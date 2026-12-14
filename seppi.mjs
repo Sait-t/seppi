@@ -2,12 +2,12 @@
 // Seppi — interactive launcher for the local Seppia inference server.
 //
 //   seppi          pick model/drafter/context/host/key, start the server,
-//                  then choose which AI CLI to hand it to (default: copilot)
+//                  then choose which coding agent to hand it to (default: copilot)
 //   seppi start    just start the server with the last-used (remembered) setup
 //   seppi stop     stop the running server
 //   seppi status   is it running? on what port?
 //   seppi config   open the settings picker
-//   seppi ai       pick and launch an AI CLI (no server changes)
+//   seppi ai       pick and launch a coding agent (no server changes)
 //   seppi models   list detected models
 //   seppi key      manage the API key
 //   seppi logs     tail the server log
@@ -34,18 +34,22 @@ const CTX_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 10
 const CTX_LABELS = ['4K', '8K', '16K', '32K', '64K', '128K', '256K', '512K', '1M', '2M', '4M'];
 const DRAFTERS = ['mtp', 'dflash2', 'auto', 'none', 'dspark', 'suffix', 'hybrid'];
 
-const AI_CLIS = [
-  { name: 'copilot', desc: 'GitHub Copilot CLI (default)' },
-  { name: 'openclaw', desc: 'OpenClaw CLI' },
-  { name: 'opencode', desc: 'OpenCode' },
-  { name: 'deepseek', desc: 'DeepSeek CLI' },
+const AGENTS = [
+  { name: 'copilot', desc: 'GitHub Copilot CLI' },
   { name: 'claude', desc: 'Claude Code' },
   { name: 'codex', desc: 'OpenAI Codex CLI' },
-  { name: 'gemini', desc: 'Gemini CLI' },
+  { name: 'gemini', desc: 'Google Gemini CLI' },
+  { name: 'opencode', desc: 'OpenCode' },
+  { name: 'openclaw', desc: 'OpenClaw' },
+  { name: 'cursor-agent', desc: 'Cursor CLI' },
+  { name: 'qwen', desc: 'Qwen Code' },
+  { name: 'amp', desc: 'Amp (Sourcegraph)' },
+  { name: 'droid', desc: 'Factory Droid' },
   { name: 'aider', desc: 'Aider' },
-  { name: 'goose', desc: 'Block Goose' },
-  { name: 'crush', desc: 'Charm Crush' },
-  { name: 'iflow', desc: 'iFlow CLI' },
+  { name: 'goose', desc: 'Goose (Block)' },
+  { name: 'crush', desc: 'Crush (Charm)' },
+  { name: 'iflow', desc: 'iFlow' },
+  { name: 'deepseek', desc: 'DeepSeek CLI' },
 ];
 
 // ---------------------------------------------------------------------------
@@ -133,10 +137,15 @@ async function pick(title, items, opts = {}) {
     lines.push(cyan(title) + (filter ? dim(`  (filter: ${filter})`) : dim('  type to filter, ↑/↓ move, Tab/Enter pick')));
     if (!shown.length) lines.push(dim('  no matches — press Esc to clear the filter'));
     shown.forEach((it, r) => {
-      const mark = r === cursor ? green('❯ ') : '  ';
-      const check = it.value === current ? yellow(' ●') : '';
-      const desc = it.description ? dim(`  ${it.description}`) : '';
-      lines.push(`${mark}${it.label}${desc}${check}`);
+      const disabled = it.enabled === false;
+      const active = r === cursor;
+      let mark;
+      if (disabled) mark = '  ' + dim('·');
+      else mark = active ? green('❯ ') : '  ';
+      const check = it.value === current && !disabled ? yellow(' ●') : '';
+      const desc = it.description ? (disabled ? dim(`  not installed`) : dim(`  ${it.description}`)) : '';
+      const label = disabled ? dim(it.label) : it.label;
+      lines.push(`${mark}${label}${desc}${check}`);
     });
     if (opts.footer) lines.push(dim(`  ${opts.footer}`));
     process.stdout.write('\n' + lines.join('\n') + '\n');
@@ -153,14 +162,26 @@ async function pick(title, items, opts = {}) {
       process.stdout.write('\n');
       resolve(v);
     };
+    const nextEnabled = (from, step) => {
+      const shown = shownItems();
+      if (!shown.length) return from;
+      let i = from;
+      for (let n = 0; n < shown.length; n++) {
+        i = Math.max(0, Math.min(shown.length - 1, i + step));
+        if (shown[i].enabled !== false) return i;
+        if (i === 0 || i === shown.length - 1) return from; // hit an end
+      }
+      return from;
+    };
     const onKey = (buf) => {
       const s = buf.toString('utf8');
       if (s === '\x03') { done(opts.cancelValue); return; }
-      if (s === '\x1b[A' || s === '\x1bOA') { cursor = Math.max(0, cursor - 1); render(); return; }
-      if (s === '\x1b[B' || s === '\x1bOB') { cursor = Math.min(shownItems().length - 1, cursor + 1); render(); return; }
+      if (s === '\x1b[A' || s === '\x1bOA') { cursor = nextEnabled(cursor, -1); render(); return; }
+      if (s === '\x1b[B' || s === '\x1bOB') { cursor = nextEnabled(cursor, 1); render(); return; }
       if (s === '\r' || s === '\n' || s === '\t') {
         const shown = shownItems();
-        done(shown[cursor] ? shown[cursor].value : undefined);
+        const item = shown[cursor];
+        if (item && item.enabled !== false) done(item.value);
         return;
       }
       if (s === '\x1b') { filter = ''; cursor = 0; render(); return; }
@@ -480,7 +501,7 @@ function tailLog(lines = 40) {
 }
 
 // ---------------------------------------------------------------------------
-// AI CLI discovery & launch
+// Coding-agent discovery & launch
 // ---------------------------------------------------------------------------
 
 function which(name) {
@@ -490,28 +511,39 @@ function which(name) {
   return first ? first.trim() : null;
 }
 
-function detectAiClis() {
-  const found = [];
-  for (const c of AI_CLIS) {
-    const p = which(c.name);
-    if (p) found.push({ ...c, path: p });
+// Every known agent, marked installed or not (installed ones first).
+function listAgents() {
+  const installed = [];
+  const missing = [];
+  for (const a of AGENTS) {
+    const p = which(a.name);
+    if (p) installed.push({ ...a, path: p, enabled: true });
+    else missing.push({ ...a, enabled: false });
   }
-  return found;
+  return [...installed, ...missing];
 }
 
 async function launchAiCli() {
-  const found = detectAiClis();
-  const items = found.map((c) => ({ label: c.name, description: c.desc || '', value: c.name }));
-  items.push({ label: '(other…)', description: 'type a command name', value: '__other__' });
-  const preferred = config.lastCli && found.some((f) => f.name === config.lastCli)
+  const agents = listAgents();
+  const items = agents.map((a) => ({
+    label: a.name,
+    description: a.desc || '',
+    value: a.name,
+    enabled: a.enabled,
+  }));
+  items.push({ label: '(other…)', description: 'type a command name', value: '__other__', enabled: true });
+  const preferred = config.lastCli && agents.some((a) => a.name === config.lastCli && a.enabled)
     ? config.lastCli : 'copilot';
-  let choice = await pick('Which AI CLI should I use?', items, { current: preferred });
+  let choice = await pick('Which agent should I use?', items, {
+    current: preferred,
+    footer: 'grayed-out agents are not installed',
+  });
   if (!choice) return;
   if (choice === '__other__') {
     choice = await promptText('Command to run:', '');
     if (!choice) return;
   }
-  const known = found.find((f) => f.name === choice);
+  const known = agents.find((a) => a.name === choice && a.enabled);
   if (known) {
     config.lastCli = choice;
     saveConfig();
@@ -745,19 +777,19 @@ function syncCopilotEntry() {
 // ---------------------------------------------------------------------------
 
 function showHelp() {
-  console.log(`Seppi — start the Seppia server and pick an AI CLI
+  console.log(`Seppi — start the Seppia server and pick a coding agent
 
 Usage: seppi [command] [options]
 
 Commands:
-  (none)      Full flow: verify settings, start server, choose AI CLI
+  (none)      Full flow: verify settings, start server, choose coding agent
   start       Start the server with the remembered settings
   stop        Stop the running server
   restart     Stop + start
   status      Show what is running
   config      Open the settings picker (model, drafter, ctx, host, key…)
   models      List detected models
-  ai          Launch an AI CLI without touching the server
+  ai          Launch a coding agent without touching the server
   key         Manage the API key
   logs        Show the last lines of the server log
   help        Show this help
@@ -769,7 +801,7 @@ Options:
   --ctx N         Override context tokens (0 = auto)
   --model PATH    Override the model path
   -y, --yes       Skip settings review; start with remembered settings
-  -q, --quiet     Do not launch the AI CLI afterwards
+  -q, --quiet     Do not launch a coding agent afterwards
   --dry-run       Print the exact seppia command and exit without starting`);
 }
 
@@ -799,7 +831,7 @@ async function cmdConfig() {
       { label: 'Port', description: String(config.port), value: 'port' },
       { label: 'API key…', value: 'key' },
       {
-        label: 'Stop server when the AI CLI closes',
+        label: 'Stop server when the agent exits',
         description: config.killServerOnExit ? 'on' : 'off (server keeps running)',
         value: 'onexit',
       },
@@ -839,7 +871,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.1.0'); return;
+    case 'version': console.log('seppi 1.2.0'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
@@ -895,7 +927,7 @@ async function serverControlMenu(quiet) {
   syncCopilotEntry();
   for (;;) {
     const action = await pick('Server controls', [
-      { label: 'Launch AI CLI', description: `server stops when the CLI exits: ${config.killServerOnExit ? 'yes' : 'no'}`, value: 'cli' },
+      { label: 'Launch coding agent', description: `server stops when the agent exits: ${config.killServerOnExit ? 'yes' : 'no'}`, value: 'cli' },
       { label: 'Restart server', description: 'stop and start again', value: 'restart' },
       { label: 'Stop server', description: 'shut it down and exit', value: 'stop' },
       { label: 'Show recent logs', value: 'logs' },

@@ -1,20 +1,18 @@
 # Seppi
 
-Run `Seppi` in PowerShell (or any terminal) to start your local [Seppia](https://github.com/sfumato-ai/seppia) inference server with an interactive setup — model, drafter, context size, host, API key — then pick which AI CLI (Copilot, OpenClaw, DeepSeek, …) to use. Everything you choose is remembered.
+Run `Seppi` in PowerShell (or any terminal) to start your local [Seppia](https://github.com/sfumato-ai/seppia) inference server with an interactive setup — model, drafter, context size, host, API key — then pick which coding agent to use: GitHub Copilot, Claude Code, OpenAI Codex, Gemini CLI, OpenCode, and more. Installed agents are shown bright; missing ones are grayed out. Everything you choose is remembered.
 
 ```
 PS> Seppi
 
-? Ready to start Seppia
-❯ Start with current setup   model=Qwen4-35B-A3B-Dflash2  drafter=mtp  ctx=1M  port=8003
-  Change settings…
-  Exit
+? Which agent should I use?
+❯ copilot      GitHub Copilot CLI ●
+  claude       Claude Code
+  codex        OpenAI Codex CLI
+· gemini       Google Gemini CLI   not installed
+· aider        Aider               not installed
 
 Waiting for the server to come up ...ready!
-
-? Which AI CLI should I use?
-❯ copilot    GitHub Copilot CLI (default)
-  openclaw   OpenClaw CLI
 ```
 
 ## Install
@@ -46,17 +44,21 @@ If your release asset already contains a prebuilt `seppi.exe`, the installer ski
 | `Seppi status` | Is it running? |
 | `Seppi config` | Settings picker: model, drafter, context size, host, port, API key, exit behavior, advanced |
 | `Seppi models` | List detected models |
-| `Seppi ai` | Launch an AI CLI without touching the server |
+| `Seppi ai` | Launch a coding agent without touching the server |
 | `Seppi key` | Copy / regenerate / set the API key, move the key file |
 | `Seppi logs` | Last lines of the server log |
 | `Seppi --help` | Help |
 
 One-off overrides: `Seppi --port 8004 --drafter dflash2`, `Seppi -y` (skip the setup review), `Seppi -q` (don't launch an AI CLI after starting), `Seppi --dry-run` (print the exact command, start nothing).
 
-### Server lifetime vs. the AI CLI
+### Server lifetime vs. the agent
 
-By default the Seppia server **stops automatically when the AI CLI exits** (like Copilot closing). Toggle this with
-`Seppi config` → "Stop server when the AI CLI closes" (on/off), or turn it off to keep the server warm between sessions.
+By default the Seppia server **stops automatically when the coding agent exits** (like Copilot closing). Toggle this with
+`Seppi config` → "Stop server when the agent exits" (on/off), or turn it off to keep the server warm between sessions.
+
+### Agents
+
+Seppi detects the agents installed on your machine from: `copilot`, `claude` (Claude Code), `codex` (OpenAI), `gemini` (Google), `opencode`, `openclaw`, `cursor-agent`, `qwen`, `amp`, `droid`, `aider`, `goose`, `crush`, `iflow`, `deepseek`. Installed ones are listed bright and selectable; missing ones appear dimmed with "not installed" and are skipped by the arrow keys.
 
 ## Interactive picker
 
