@@ -38,18 +38,19 @@ const AGENTS = [
   { name: 'copilot', desc: 'GitHub Copilot CLI' },
   { name: 'claude', desc: 'Claude Code' },
   { name: 'codex', desc: 'OpenAI Codex CLI' },
+  { name: 'chatgpt', desc: 'ChatGPT CLI' },
   { name: 'gemini', desc: 'Google Gemini CLI' },
   { name: 'opencode', desc: 'OpenCode' },
   { name: 'openclaw', desc: 'OpenClaw' },
   { name: 'cursor-agent', desc: 'Cursor CLI' },
   { name: 'qwen', desc: 'Qwen Code' },
+  { name: 'dsh', desc: 'DeepSeek Harness' },
   { name: 'amp', desc: 'Amp (Sourcegraph)' },
   { name: 'droid', desc: 'Factory Droid' },
   { name: 'aider', desc: 'Aider' },
   { name: 'goose', desc: 'Goose (Block)' },
   { name: 'crush', desc: 'Crush (Charm)' },
   { name: 'iflow', desc: 'iFlow' },
-  { name: 'deepseek', desc: 'DeepSeek CLI' },
 ];
 
 // ---------------------------------------------------------------------------
@@ -434,6 +435,14 @@ async function startServer() {
     return true;
   }
 
+  // Re-check right before spawning: another Seppi window (or the VS Code
+  // extension) may have started a server while we were preparing. Only one
+  // server ever runs per port.
+  if (await probeServer()) {
+    console.log(yellow('A Seppia server came up while Seppi was preparing — not starting a second one.'));
+    return true;
+  }
+
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
 
   if (IS_WIN) {
@@ -457,19 +466,7 @@ async function startServer() {
     child.unref();
   }
 
-  const startTime = Date.now();
-  process.stdout.write('Waiting for the server to come up');
-  while (!(await probeServer(2000))) {
-    if (Date.now() - startTime > 5 * 60 * 1000) {
-      process.stdout.write('\n');
-      console.log(yellow('Server did not come up within 5 minutes — check the log file.'));
-      return false;
-    }
-    process.stdout.write('.');
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-  process.stdout.write('\n');
-  console.log(green('Server ready ✓'));
+  console.log(green('Server launched — starting in the background.') + dim(' Follow with `seppi logs`.'));
   return true;
 }
 
@@ -504,11 +501,34 @@ function tailLog(lines = 40) {
 // Coding-agent discovery & launch
 // ---------------------------------------------------------------------------
 
+// Extra directories agents commonly install into even when the user's PATH
+// was never updated (Windows PATH edits don't reach already-open shells).
+const EXTRA_BIN_DIRS = [
+  path.join(os.homedir(), '.local', 'bin'),
+  path.join(os.homedir(), 'AppData', 'Roaming', 'npm'),
+  path.join(os.homedir(), 'AppData', 'Local', 'Microsoft', 'WinGet', 'Links'),
+  path.join(os.homedir(), '.cargo', 'bin'),
+  path.join(os.homedir(), 'go', 'bin'),
+];
+
 function which(name) {
   const r = spawnSync(IS_WIN ? 'where.exe' : 'which', [name], { encoding: 'utf8' });
-  if (r.status !== 0) return null;
-  const first = (r.stdout || '').split(/\r?\n/).find(Boolean);
-  return first ? first.trim() : null;
+  if (r.status === 0) {
+    const first = (r.stdout || '').split(/\r?\n/).find(Boolean);
+    if (first) return first.trim();
+  }
+  for (const dir of EXTRA_BIN_DIRS) {
+    // On Windows prefer directly-spawnable shims (.exe/.cmd/.bat) over
+    // extensionless or .ps1 files that cmd.exe cannot run.
+    const exts = IS_WIN ? ['.exe', '.cmd', '.bat', '', '.ps1'] : ['', '.sh'];
+    for (const ext of exts) {
+      const candidate = path.join(dir, name + ext);
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch { /* ignore */ }
+    }
+  }
+  return null;
 }
 
 // Every known agent, marked installed or not (installed ones first).
@@ -556,7 +576,9 @@ async function launchAiCli() {
   }
   await new Promise((resolve) => {
     let started = true;
-    const cli = spawn(choice, [], { stdio: 'inherit', shell: IS_WIN });
+    // Prefer the resolved path: the agent may not be on PATH (e.g. ~/.local/bin).
+    const cmd = known && known.path ? known.path : choice;
+    const cli = spawn(cmd, [], { stdio: 'inherit', shell: IS_WIN });
     cli.on('error', () => {
       if (started) console.error('Could not run ' + choice + '. Is it installed?');
       started = false;
@@ -871,7 +893,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.2.0'); return;
+    case 'version': console.log('seppi 1.3.0'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
@@ -928,7 +950,8 @@ async function serverControlMenu(quiet) {
   for (;;) {
     const action = await pick('Server controls', [
       { label: 'Launch coding agent', description: `server stops when the agent exits: ${config.killServerOnExit ? 'yes' : 'no'}`, value: 'cli' },
-      { label: 'Restart server', description: 'stop and start again', value: 'restart' },
+      { label: 'Adjust settings & restart', description: 'change context size, drafter, … and apply to the running server', value: 'adjust' },
+      { label: 'Restart server', description: 'stop and start again with current settings', value: 'restart' },
       { label: 'Stop server', description: 'shut it down and exit', value: 'stop' },
       { label: 'Show recent logs', value: 'logs' },
       { label: 'Settings…', value: 'config' },
@@ -939,6 +962,25 @@ async function serverControlMenu(quiet) {
       if (quiet) return;
       await launchAiCli(); // stops the server on exit when configured
       return;
+    }
+    if (action === 'adjust') {
+      await cmdConfig();
+      const apply = await pick('Apply changes', [
+        { label: 'Restart server now', description: 'briefly drops connections, then reloading with the new settings', value: 'restart' },
+        { label: 'Not now', description: 'settings are saved; restart later', value: 'later' },
+      ], {});
+      if (apply === 'restart') {
+        await stopServer();
+        await new Promise((r) => setTimeout(r, 1500));
+        const ok = await startServer();
+        if (ok) {
+          syncCopilotEntry();
+          console.log(green('Server restarted with the new settings — your agent session reconnects automatically.'));
+        } else {
+          process.exitCode = 1;
+        }
+      }
+      continue; // back to the control menu
     }
     if (action === 'restart') {
       await stopServer();
