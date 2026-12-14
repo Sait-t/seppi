@@ -1,0 +1,829 @@
+#!/usr/bin/env node
+// Seppi — interactive launcher for the local Seppia inference server.
+//
+//   seppi          pick model/drafter/context/host/key, start the server,
+//                  then choose which AI CLI to hand it to (default: copilot)
+//   seppi start    just start the server with the last-used (remembered) setup
+//   seppi stop     stop the running server
+//   seppi status   is it running? on what port?
+//   seppi config   open the settings picker
+//   seppi ai       pick and launch an AI CLI (no server changes)
+//   seppi models   list detected models
+//   seppi key      manage the API key
+//   seppi logs     tail the server log
+//   seppi --help   show help
+//
+// Dependencies: none (Node >= 20 only).
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { spawn, spawnSync } from 'node:child_process';
+
+const IS_WIN = process.platform === 'win32';
+const CONFIG_DIR = process.env.SEPPPI_HOME
+  ? path.resolve(process.env.SEPPPI_HOME)
+  : path.join(os.homedir(), '.seppi');
+const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
+const LOG_FILE = path.join(CONFIG_DIR, 'server.log');
+
+const CTX_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304];
+const CTX_LABELS = ['4K', '8K', '16K', '32K', '64K', '128K', '256K', '512K', '1M', '2M', '4M'];
+const DRAFTERS = ['mtp', 'dflash2', 'auto', 'none', 'dspark', 'suffix', 'hybrid'];
+
+const AI_CLIS = [
+  { name: 'copilot', desc: 'GitHub Copilot CLI (default)' },
+  { name: 'openclaw', desc: 'OpenClaw CLI' },
+  { name: 'opencode', desc: 'OpenCode' },
+  { name: 'deepseek', desc: 'DeepSeek CLI' },
+  { name: 'claude', desc: 'Claude Code' },
+  { name: 'codex', desc: 'OpenAI Codex CLI' },
+  { name: 'gemini', desc: 'Gemini CLI' },
+  { name: 'aider', desc: 'Aider' },
+  { name: 'goose', desc: 'Block Goose' },
+  { name: 'crush', desc: 'Charm Crush' },
+  { name: 'iflow', desc: 'iFlow CLI' },
+];
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+const DEFAULTS = {
+  modelPath: '',
+  modelFolders: [],
+  drafter: 'mtp',
+  contextSize: 1048576,
+  host: '',
+  hosts: ['127.0.0.1', '0.0.0.0'],
+  port: 8003,
+  quant: 'kv=seal2',
+  embedHost: true,
+  vramBudget: '',
+  extraArgs: '',
+  apiKeyPath: path.join(CONFIG_DIR, 'api.key'),
+  lastCli: 'copilot',
+};
+
+let config = { ...DEFAULTS };
+
+function loadConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    config = { ...DEFAULTS, ...raw };
+    if (!config.apiKeyPath) config.apiKeyPath = DEFAULTS.apiKeyPath;
+  } catch { /* first run: use defaults */ }
+}
+
+function saveConfig() {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+}
+
+function expand(p) {
+  if (!p) return p;
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// Terminal helpers & interactive picker
+// ---------------------------------------------------------------------------
+
+const isTTY = process.stdin.isTTY && process.stdout.isTTY;
+const color = (c, s) => (isTTY ? `\x1b[${c}m${s}\x1b[0m` : s);
+const bold = (s) => color('1', s);
+const cyan = (s) => color('36', s);
+const dim = (s) => color('2', s);
+const green = (s) => color('32', s);
+const yellow = (s) => color('33', s);
+
+function clearLine() { if (isTTY) process.stdout.write('\r\x1b[2K'); }
+
+// Generic list picker: arrows move, typing filters, Tab/Enter = accept,
+// Esc clears the filter, Ctrl-C cancels (returns undefined).
+async function pick(title, items, opts = {}) {
+  if (!isTTY) {
+    // Non-interactive fallback: pick by index (env) or the first item.
+    const i = Number(process.env.SEPPY_PICK);
+    return items[Number.isFinite(i) && items[i] ? i : 0].value;
+  }
+  const current = opts.current;
+  let filter = '';
+  let cursor = 0;
+  let drawableLines = 0;
+
+  const shownItems = () => {
+    const base = items.filter((it) => it.value !== 'skip');
+    if (!filter) return base;
+    const f = filter.toLowerCase();
+    return base.filter((it) => `${it.label} ${it.description || ''}`.toLowerCase().includes(f));
+  };
+
+  const render = () => {
+    if (drawableLines) process.stdout.write(`\x1b[${drawableLines}F`);
+    const shown = shownItems();
+    cursor = Math.max(0, Math.min(cursor, Math.max(0, shown.length - 1)));
+    const lines = [];
+    lines.push(cyan(title) + (filter ? dim(`  (filter: ${filter})`) : dim('  type to filter, ↑/↓ move, Tab/Enter pick')));
+    if (!shown.length) lines.push(dim('  no matches — press Esc to clear the filter'));
+    shown.forEach((it, r) => {
+      const mark = r === cursor ? green('❯ ') : '  ';
+      const check = it.value === current ? yellow(' ●') : '';
+      const desc = it.description ? dim(`  ${it.description}`) : '';
+      lines.push(`${mark}${it.label}${desc}${check}`);
+    });
+    if (opts.footer) lines.push(dim(`  ${opts.footer}`));
+    process.stdout.write('\n' + lines.join('\n') + '\n');
+    drawableLines = lines.length + 1;
+  };
+
+  return new Promise((resolve) => {
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    const done = (v) => {
+      process.stdin.setRawMode(false);
+      process.stdin.removeListener('data', onKey);
+      process.stdin.pause();
+      process.stdout.write('\n');
+      resolve(v);
+    };
+    const onKey = (buf) => {
+      const s = buf.toString('utf8');
+      if (s === '\x03') { done(opts.cancelValue); return; }
+      if (s === '\x1b[A' || s === '\x1bOA') { cursor = Math.max(0, cursor - 1); render(); return; }
+      if (s === '\x1b[B' || s === '\x1bOB') { cursor = Math.min(shownItems().length - 1, cursor + 1); render(); return; }
+      if (s === '\r' || s === '\n' || s === '\t') {
+        const shown = shownItems();
+        done(shown[cursor] ? shown[cursor].value : undefined);
+        return;
+      }
+      if (s === '\x1b') { filter = ''; cursor = 0; render(); return; }
+      if (s === '\x7f' || s === '\b') { filter = filter.slice(0, -1); cursor = 0; render(); return; }
+      if (s >= ' ' && s <= '~') { filter += s; cursor = 0; render(); return; }
+    };
+    render();
+    process.stdin.on('data', onKey);
+  });
+}
+
+async function promptText(title, initial = '', validate) {
+  if (!isTTY) return process.env.SEPPY_TEXT ?? initial;
+  let value = initial;
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  process.stdout.write(cyan(title) + dim(' (Enter to accept, Esc to cancel)') + ' ' + value);
+  return new Promise((resolve) => {
+    const done = (v) => {
+      process.stdin.setRawMode(false);
+      process.stdin.removeListener('data', onKey);
+      process.stdin.pause();
+      process.stdout.write('\n');
+      resolve(v);
+    };
+    const redraw = () => {
+      process.stdout.write('\r\x1b[2K' + cyan(title) + ' ' + value);
+      const err = validate ? validate(value) : null;
+      if (err) process.stdout.write(dim(`  ${err}`));
+    };
+    const onKey = (buf) => {
+      const s = buf.toString('utf8');
+      if (s === '\x03') { done(undefined); return; }
+      if (s === '\r' || s === '\n') {
+        const err = validate ? validate(value) : null;
+        if (!err) done(value.trim());
+        return;
+      }
+      if (s === '\x1b') { done(undefined); return; }
+      if (s === '\x7f' || s === '\b') { value = value.slice(0, -1); redraw(); return; }
+      if (s >= ' ' && s <= '~') { value += s; redraw(); return; }
+    };
+    process.stdin.on('data', onKey);
+    redraw();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Model discovery
+// ---------------------------------------------------------------------------
+
+function defaultModelRoots() {
+  const home = os.homedir();
+  return [path.join(home, 'AI', 'Models'), path.join(home, 'AI')];
+}
+
+function listModels() {
+  const roots = config.modelFolders && config.modelFolders.length
+    ? config.modelFolders
+    : defaultModelRoots();
+  const models = [];
+  const seen = new Set();
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    let entries;
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.') || seen.has(path.join(root, e.name).toLowerCase())) continue;
+      const dir = path.join(root, e.name);
+      let sub;
+      try { sub = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      let gguf = null;
+      let safetensors = false;
+      for (const s of sub) {
+        if (!s.isFile()) continue;
+        if (/\.gguf$/i.test(s.name) && !/-0000[2-9]-of-/.test(s.name)) gguf = s.name;
+        if (/^model\.safetensors$/i.test(s.name)) safetensors = true;
+      }
+      if (gguf) {
+        seen.add(dir.toLowerCase());
+        models.push({ label: e.name, path: path.join(dir, gguf), root: dir });
+      } else if (safetensors) {
+        seen.add(dir.toLowerCase());
+        models.push({ label: e.name, path: dir, root: dir });
+      }
+    }
+  }
+  return models;
+}
+
+function findDrafterPath(modelPath) {
+  const dir = fs.existsSync(modelPath) && fs.statSync(modelPath).isDirectory()
+    ? modelPath : path.dirname(modelPath);
+  const candidates = [
+    path.join(dir, 'dflash2'),
+    path.join(dir, '..', 'Qwen4-35B-A3B-Dflash2'),
+    path.join(dir, '..', 'Qwen4-35B-A3B-dflash2'),
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(path.join(c, 'model.safetensors'))) return c;
+    } catch { /* ignore */ }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Server control
+// ---------------------------------------------------------------------------
+
+function probeServer(timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const req = http.get(
+      { host: '127.0.0.1', port: config.port, path: '/health', timeout: timeoutMs },
+      (res) => { res.resume(); resolve(res.statusCode < 500); });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+  });
+}
+
+async function waitForReady(timeoutMs = 120000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await probeServer(2000)) return true;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  return false;
+}
+
+function findSeppiaExe() {
+  if (config.seppiaExe) {
+    try { if (fs.existsSync(config.seppiaExe)) return config.seppiaExe; } catch { /* ignore */ }
+  }
+  const fromPath = spawnSync('where.exe', ['seppia'], { encoding: 'utf8' });
+  if (fromPath.status === 0) {
+    const first = fromPath.stdout.split(/\r?\n/).find(Boolean);
+    if (first && fs.existsSync(first.trim())) return first.trim();
+  }
+  const candidates = [
+    path.join(os.homedir(), 'AppData', 'Local', 'seppia', 'bin', 'seppia.exe'),
+    path.join(os.homedir(), '.local', 'bin', 'seppia'),
+    '/usr/local/bin/seppia',
+  ];
+  for (const c of candidates) {
+    try { if (fs.existsSync(c)) return c; } catch { /* ignore */ }
+  }
+  return null;
+}
+
+function buildArgs(modelPath) {
+  const args = ['serve', path.resolve(modelPath)];
+  if (config.host) args.push('--host', config.host);
+  if (config.drafter && config.drafter !== 'none') {
+    args.push('--drafter', config.drafter);
+    if (config.drafter === 'dflash2') {
+      const dp = findDrafterPath(modelPath);
+      if (dp) args.push('--drafter-path', dp);
+    }
+  }
+  if (config.quant) args.push('--quant', config.quant);
+  args.push('--ctx', config.contextSize > 0 ? String(config.contextSize) : 'auto');
+  if (config.embedHost) args.push('--embed-host');
+  if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
+  args.push('--port', String(config.port));
+  if (ensureApiKey()) args.push('--api-key-file', config.apiKeyPath);
+  const extra = (config.extraArgs || '').trim();
+  if (extra) args.push(...extra.split(/\s+/).filter(Boolean));
+  return args;
+}
+
+function ensureApiKey() {
+  const keyFile = expand(config.apiKeyPath);
+  try {
+    if (!fs.existsSync(keyFile)) {
+      fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+      fs.writeFileSync(keyFile, 'sk-' + crypto.randomBytes(24).toString('hex') + '\n');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function startServer() {
+  if (await probeServer()) {
+    console.log(yellow('A server is already answering on port ' + config.port + ' — adopting it.'));
+    return true;
+  }
+  const models = listModels();
+  let modelPath = expand(config.modelPath || '');
+  if (!modelPath || !fs.existsSync(modelPath)) {
+    if (models.length === 0) {
+      console.error('No models found. Add folders via `seppi config` (model folders).');
+      return false;
+    }
+    modelPath = models[0].path;
+    config.modelPath = modelPath;
+    saveConfig();
+  }
+  const exe = findSeppiaExe();
+  if (!exe) {
+    console.error('Could not find the `seppia` executable. Install seppia or set SEPPPI_EXE.');
+    return false;
+  }
+  if (config.drafter === 'dflash2' && !findDrafterPath(modelPath)) {
+    console.log(yellow('warning: dflash2 selected but no drafter weights found next to the model'));
+  }
+  const args = buildArgs(modelPath);
+
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${config.contextSize === 0 ? 'auto' : config.contextSize} port=${config.port}`));
+  console.log(dim(`Server log: ${LOG_FILE}`));
+
+  if (IS_WIN) {
+    const quote = (s) => (/\s/.test(s) || s === '' ? `"${s}"` : s);
+    const cmdLine = [quote(exe), ...args.map(quote)].join(' ')
+      + ` >> "${LOG_FILE}" 2>&1`;
+    const child = spawn('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+      detached: true,
+      stdio: 'ignore',
+      cwd: path.dirname(path.resolve(modelPath)),
+      windowsVerbatimArguments: true,
+    });
+    child.unref();
+  } else {
+    const out = fs.openSync(LOG_FILE, 'a');
+    const child = spawn(exe, args, {
+      detached: true,
+      stdio: ['ignore', out, out],
+      cwd: path.dirname(path.resolve(modelPath)),
+    });
+    child.unref();
+  }
+
+  const startTime = Date.now();
+  process.stdout.write('Waiting for the server to come up');
+  while (!(await probeServer(2000))) {
+    if (Date.now() - startTime > 5 * 60 * 1000) {
+      process.stdout.write('\n');
+      console.log(yellow('Server did not come up within 5 minutes — check the log file.'));
+      return false;
+    }
+    process.stdout.write('.');
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  process.stdout.write('\n');
+  console.log(green('Server ready ✓'));
+  return true;
+}
+
+async function stopServer() {
+  let r;
+  if (IS_WIN) {
+    const ps = '$c = Get-NetTCPConnection -LocalPort ' + config.port + ' -State Listen -ErrorAction SilentlyContinue; ' +
+      'if ($c) { $c | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }; \'stopped\' } else { \'none\' }';
+    r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8' });
+  } else {
+    r = spawnSync('sh', ['-c', `lsof -ti tcp:${config.port} 2>/dev/null | xargs -r kill; echo done`], { encoding: 'utf8' });
+  }
+  const out = ((r.stdout || '') + (r.stderr || '')).trim();
+  if (out.includes('stopped')) {
+    console.log(green('Server stopped.'));
+  } else {
+    console.log('No server is listening on port ' + config.port + '.');
+  }
+}
+
+function tailLog(lines = 40) {
+  try {
+    const content = fs.readFileSync(LOG_FILE, 'utf8');
+    const tail = content.split(/\r?\n/).slice(-lines);
+    console.log(tail.join('\n'));
+  } catch {
+    console.log('(no log yet at ' + LOG_FILE + ')');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AI CLI discovery & launch
+// ---------------------------------------------------------------------------
+
+function which(name) {
+  const r = spawnSync(IS_WIN ? 'where.exe' : 'which', [name], { encoding: 'utf8' });
+  if (r.status !== 0) return null;
+  const first = (r.stdout || '').split(/\r?\n/).find(Boolean);
+  return first ? first.trim() : null;
+}
+
+function detectAiClis() {
+  const found = [];
+  for (const c of AI_CLIS) {
+    const p = which(c.name);
+    if (p) found.push({ ...c, path: p });
+  }
+  return found;
+}
+
+async function launchAiCli() {
+  const found = detectAiClis();
+  const items = found.map((c) => ({ label: c.name, description: c.desc || '', value: c.name }));
+  items.push({ label: '(other…)', description: 'type a command name', value: '__other__' });
+  const preferred = config.lastCli && found.some((f) => f.name === config.lastCli)
+    ? config.lastCli : 'copilot';
+  let choice = await pick('Which AI CLI should I use?', items, { current: preferred });
+  if (!choice) return;
+  if (choice === '__other__') {
+    choice = await promptText('Command to run:', '');
+    if (!choice) return;
+  }
+  const known = found.find((f) => f.name === choice);
+  if (known) {
+    config.lastCli = choice;
+    saveConfig();
+  }
+  console.log(cyan(`\nLaunching ${bold(choice)} — the Seppia server keeps running in the background.`));
+  console.log(dim(`(stop it later with \`seppi stop\`)`));
+  const cli = spawn(choice, [], { stdio: 'inherit', shell: IS_WIN });
+  cli.on('error', () => {
+    console.error('Could not run ' + choice + '. Is it installed?');
+  });
+  cli.on('exit', () => {
+    console.log(dim('\nSession ended. Server is still running — `seppi stop` to stop it, `seppi` to start a new session.'));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Settings menus
+// ---------------------------------------------------------------------------
+
+function fmtCtx(n) {
+  const i = CTX_PRESETS.indexOf(n);
+  return i >= 0 ? `${CTX_LABELS[i]} (${n.toLocaleString('en-US')} tokens)` : `${n} tokens`;
+}
+
+async function pickModel() {
+  const models = listModels();
+  if (models.length === 0) {
+    console.log(yellow('No models found in ' + JSON.stringify(config.modelFolders?.length ? config.modelFolders : defaultModelRoots())));
+    const p = await promptText('Path to model (.gguf or folder):', '', (v) => fs.existsSync(expand(v)) ? null : 'not found');
+    if (p) { config.modelPath = expand(p); saveConfig(); }
+    return;
+  }
+  const cur = expand(config.modelPath || '');
+  const items = models.map((m) => ({ label: m.label, description: m.root, value: m.path }));
+  const v = await pick('Model', items, { current: cur });
+  if (v) { config.modelPath = v; saveConfig(); }
+}
+
+async function pickDrafter() {
+  const items = DRAFTERS.map((d) => ({
+    label: d === 'mtp' ? 'MTP' : d === 'dflash2' ? 'DFlash2' : d,
+    value: d,
+  }));
+  const v = await pick('Drafter', items, { current: config.drafter });
+  if (v) { config.drafter = v; saveConfig(); }
+}
+
+async function pickCtx() {
+  const items = CTX_PRESETS.map((p, i) => ({ label: CTX_LABELS[i], description: fmtCtx(p), value: p }));
+  items.push({ label: 'auto', value: 0 });
+  items.push({ label: '(custom…)', value: '__custom__' });
+  const v = await pick('Context size', items, { current: config.contextSize });
+  if (v === undefined) return;
+  if (v === '__custom__') {
+    const t = await promptText('Context tokens (number, 0 = auto):', String(config.contextSize),
+      (x) => /^\d+$/.test(x) ? null : 'enter a positive integer or 0');
+    if (t !== undefined && t !== null) { config.contextSize = Number(t); saveConfig(); }
+    return;
+  }
+  config.contextSize = v;
+  saveConfig();
+}
+
+async function pickHost() {
+  const items = (config.hosts || []).map((h) => ({
+    label: h || '(omit --host)', value: h,
+  }));
+  items.push({ label: '(custom…)', value: '__custom__' });
+  const v = await pick('Host (bind address)', items, { current: config.host });
+  if (v === undefined) return;
+  let host = v;
+  if (v === '__custom__') {
+    const t = await promptText('IP or hostname (empty = omit --host):', '');
+    if (t === undefined) return;
+    host = t;
+    if (host && !config.hosts.includes(host)) { config.hosts.push(host); }
+  }
+  config.host = host;
+  saveConfig();
+}
+
+async function pickPort() {
+  const t = await promptText(`Port (current ${config.port}):`, String(config.port),
+    (x) => (/^\d+$/.test(x) && +x > 0 && +x < 65536) ? null : 'invalid port');
+  if (t) { config.port = Number(t); saveConfig(); }
+}
+
+async function pickAdvanced() {
+  const action = await pick('Advanced', [
+    { label: 'Quantization', description: config.quant || '(none)', value: 'quant' },
+    { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
+    { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
+    { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
+    { label: 'Model search folders', description: (config.modelFolders || []).join(', ') || defaultModelRoots().join(', '), value: 'folders' },
+    { label: 'Back', value: '__back__' },
+  ], { current: null });
+  if (!action || action === '__back__') return;
+  if (action === 'quant') {
+    const t = await promptText('Quant spec (e.g. kv=seal2, empty = omit):', config.quant || '');
+    if (t !== undefined) { config.quant = t; saveConfig(); }
+  } else if (action === 'embed') {
+    config.embedHost = !config.embedHost; saveConfig();
+  } else if (action === 'vram') {
+    const t = await promptText('VRAM cap (e.g. 8gb, empty = omit):', config.vramBudget || '');
+    if (t !== undefined) { config.vramBudget = t; saveConfig(); }
+  } else if (action === 'extra') {
+    const t = await promptText('Extra raw args:', config.extraArgs || '');
+    if (t !== undefined) { config.extraArgs = t; saveConfig(); }
+  } else if (action === 'folders') {
+    const t = await promptText('Folders (comma-separated):', (config.modelFolders || defaultModelRoots()).join(', '));
+    if (t !== undefined) {
+      config.modelFolders = t.split(',').map((s) => expand(s.trim())).filter(Boolean);
+      saveConfig();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API key management
+// ---------------------------------------------------------------------------
+
+function copyToClipboard(text) {
+  try {
+    if (IS_WIN) {
+      const r = spawnSync('clip', [], { input: text });
+      return r.status === 0;
+    }
+    spawnSync('pbcopy', [], { input: text });
+    return true;
+  } catch { return false; }
+}
+
+async function keyMenu() {
+  ensureApiKey();
+  const keyFile = expand(config.apiKeyPath);
+  let key = '';
+  try { key = fs.readFileSync(keyFile, 'utf8').trim(); } catch { /* ignore */ }
+  const action = await pick('API key', [
+    { label: 'Copy key to clipboard', description: key ? key.slice(0, 12) + '…' : '(none)', value: 'copy' },
+    { label: 'Regenerate key', description: 'new random sk-… key', value: 'regen' },
+    { label: 'Set custom key', value: 'set' },
+    { label: 'Change key file location', description: keyFile, value: 'move' },
+    { label: 'Back', value: '__back__' },
+  ], {});
+  if (!action || action === '__back__') return;
+  if (action === 'copy') {
+    const ok = copyToClipboard(key);
+    console.log(ok ? green('Copied to clipboard.') : key);
+    return;
+  }
+  if (action === 'regen') {
+    fs.writeFileSync(keyFile, 'sk-' + crypto.randomBytes(24).toString('hex') + '\n');
+    copyToClipboard(fs.readFileSync(keyFile, 'utf8').trim());
+    console.log(green('New key generated (and copied). Restart the server to apply.'));
+    return;
+  }
+  if (action === 'set') {
+    const t = await promptText('New API key (empty = auto-generate):', '');
+    fs.writeFileSync(keyFile, (t || 'sk-' + crypto.randomBytes(24).toString('hex')) + '\n');
+    console.log(green('Key set. Restart the server to apply.'));
+    return;
+  }
+  if (action === 'move') {
+    const t = await promptText('New api.key path:', config.apiKeyPath);
+    if (t) {
+      const np = expand(t);
+      fs.mkdirSync(path.dirname(np), { recursive: true });
+      try { fs.copyFileSync(keyFile, np); fs.unlinkSync(keyFile); } catch { /* leave as is */ }
+      config.apiKeyPath = t; saveConfig();
+      console.log(green('Key file moved to ' + np));
+    }
+    return;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// chatLanguageModels.json sync (keeps VS Code Copilot pointed at the server)
+// ---------------------------------------------------------------------------
+
+function syncCopilotEntry() {
+  if (!config.syncCopilot) return;
+  const appData = process.env.APPDATA;
+  if (!appData) return;
+  const file = path.join(appData, 'Code', 'User', 'chatLanguageModels.json');
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const models = Array.isArray(data) ? data : (data.models || []);
+    let changed = false;
+    for (const m of models) {
+      const s = JSON.stringify(m).toLowerCase();
+      if (!s.includes('seppia')) continue;
+      if (m.url && config.port) {
+        try {
+          const u = new URL(m.url);
+          if (+u.port !== config.port) { u.port = String(config.port); m.url = u.toString(); changed = true; }
+        } catch { /* leave url alone */ }
+      }
+      if (config.contextSize > 0) {
+        const out = 16384;
+        if (m.maxInputTokens !== config.contextSize - out) { m.maxInputTokens = config.contextSize - out; changed = true; }
+        if (m.maxOutputTokens !== out) { m.maxOutputTokens = out; changed = true; }
+      }
+    }
+    if (changed) {
+      fs.writeFileSync(file, JSON.stringify(data, null, 2));
+      console.log(dim('Synced VS Code chatLanguageModels.json for Seppia.'));
+    }
+  } catch { /* file missing or not JSON — skip silently */ }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+function showHelp() {
+  console.log(`Seppi — start the Seppia server and pick an AI CLI
+
+Usage: seppi [command] [options]
+
+Commands:
+  (none)      Full flow: verify settings, start server, choose AI CLI
+  start       Start the server with the remembered settings
+  stop        Stop the running server
+  restart     Stop + start
+  status      Show what is running
+  config      Open the settings picker (model, drafter, ctx, host, key…)
+  models      List detected models
+  ai          Launch an AI CLI without touching the server
+  key         Manage the API key
+  logs        Show the last lines of the server log
+  help        Show this help
+
+Options:
+  --port N        Override the port for this run
+  --host ADDR     Override the bind address for this run
+  --drafter D     Override the drafter (mtp|dflash2|auto|none|dspark|suffix|hybrid)
+  --ctx N         Override context tokens (0 = auto)
+  --model PATH    Override the model path
+  -y, --yes       Skip settings review; start with remembered settings
+  -q, --quiet     Do not launch the AI CLI afterwards`);
+}
+
+function applyFlags(argv) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--port') config.port = Number(argv[++i]) || config.port;
+    else if (a === '--host') config.host = argv[++i] ?? '';
+    else if (a === '--drafter') config.drafter = argv[++i] || config.drafter;
+    else if (a === '--ctx') config.contextSize = Number(argv[++i]) || 0;
+    else if (a === '--model') config.modelPath = argv[++i] || config.modelPath;
+    else out.push(a);
+  }
+  saveConfig();
+  return out;
+}
+
+async function cmdConfig() {
+  for (;;) {
+    const action = await pick('Seppi settings', [
+      { label: 'Model', description: config.modelPath ? path.basename(path.dirname(expand(config.modelPath))) : '(not set)', value: 'model' },
+      { label: 'Drafter', description: config.drafter, value: 'drafter' },
+      { label: 'Context size', description: config.contextSize === 0 ? 'auto' : fmtCtx(config.contextSize), value: 'ctx' },
+      { label: 'Host', description: config.host || '(server default)', value: 'host' },
+      { label: 'Port', description: String(config.port), value: 'port' },
+      { label: 'API key…', value: 'key' },
+      { label: 'Advanced…', value: 'advanced' },
+      { label: 'Done', value: '__done__' },
+    ], {});
+    if (!action || action === '__done__') return;
+    if (action === 'model') await pickModel();
+    else if (action === 'drafter') await pickDrafter();
+    else if (action === 'ctx') await pickCtx();
+    else if (action === 'host') await pickHost();
+    else if (action === 'port') await pickPort();
+    else if (action === 'key') await keyMenu();
+    else if (action === 'advanced') await pickAdvanced();
+  }
+}
+
+async function cmdStatus() {
+  const up = await probeServer();
+  console.log(up
+    ? green(`Seppia server is running on http://127.0.0.1:${config.port}`)
+    : yellow(`No server on port ${config.port}.`));
+}
+
+async function main() {
+  loadConfig();
+  const argv = process.argv.slice(2);
+  const cmd = argv[0];
+
+  const known = new Set(['start', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'help', '--help', '-h', 'version']);
+  let sub = known.has(cmd) ? cmd : '';
+  const rest = sub ? argv.slice(1) : argv;
+  const flags = applyFlags(rest);
+  const yes = flags.includes('-y') || flags.includes('--yes');
+  const quiet = flags.includes('-q') || flags.includes('--quiet');
+
+  switch (sub) {
+    case 'help': case '--help': case '-h': showHelp(); return;
+    case 'version': console.log('seppi 1.0.0'); return;
+    case 'status': return cmdStatus();
+    case 'stop': return stopServer();
+    case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
+    case 'config': return cmdConfig();
+    case 'key': return keyMenu();
+    case 'logs': return tailLog();
+    case 'models': {
+      const models = listModels();
+      if (!models.length) { console.log('No models found.'); return; }
+      models.forEach((m) => console.log(`${m.label}  ${dim(m.path)}`));
+      return;
+    }
+    case 'ai': return launchAiCli();
+    case 'start': break; // fall through to the default flow below
+    default: break;      // no subcommand: full interactive flow
+  }
+
+  // --- default flow -------------------------------------------------------
+  if (await probeServer()) {
+    console.log(green(`Seppia server is already running on http://127.0.0.1:${config.port}`));
+    syncCopilotEntry();
+    if (!quiet) await launchAiCli();
+    return;
+  }
+
+  if (!yes && isTTY && !sub) {
+    // Show the remembered setup and let the user tweak before starting.
+    const models = listModels();
+    const modelName = config.modelPath ? path.basename(path.dirname(expand(config.modelPath))) : (models[0]?.label ?? '(none)');
+    const action = await pick('Ready to start Seppia', [
+      {
+        label: 'Start with current setup',
+        description: `model=${modelName}  drafter=${config.drafter}  ctx=${config.contextSize === 0 ? 'auto' : config.contextSize}  port=${config.port}  host=${config.host || '(default)'}`,
+        value: 'go',
+      },
+      { label: 'Change settings…', value: 'config' },
+      { label: 'Exit', value: 'quit' },
+    ], { current: 'go' });
+    if (!action || action === 'quit') return;
+    if (action === 'config') {
+      await cmdConfig();
+      return main(); // re-enter after changes
+    }
+  }
+
+  const ok = await startServer();
+  if (!ok) process.exitCode = 1;
+  syncCopilotEntry();
+  if (!ok || quiet) return;
+  await launchAiCli();
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

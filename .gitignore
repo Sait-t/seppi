@@ -1,0 +1,4 @@
+node_modules/
+dist/
+.seppi-sea/
+*.zip
