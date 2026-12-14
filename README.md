@@ -39,19 +39,24 @@ If your release asset already contains a prebuilt `seppi.exe`, the installer ski
 
 | Command | What it does |
 | --- | --- |
-| `Seppi` | Full flow: start the server with the last-used setup, then pick an AI CLI |
+| `Seppi` | Full flow: start the server with the last-used setup, then pick an AI CLI. When the server is already running you get a control menu (launch CLI, restart, stop, logs, settings) |
 | `Seppi start` | Start the server only (remembered settings) |
 | `Seppi stop` | Stop the running server |
 | `Seppi restart` | Stop + start |
 | `Seppi status` | Is it running? |
-| `Seppi config` | Settings picker: model, drafter, context size, host, port, API key, advanced |
+| `Seppi config` | Settings picker: model, drafter, context size, host, port, API key, exit behavior, advanced |
 | `Seppi models` | List detected models |
 | `Seppi ai` | Launch an AI CLI without touching the server |
 | `Seppi key` | Copy / regenerate / set the API key, move the key file |
 | `Seppi logs` | Last lines of the server log |
 | `Seppi --help` | Help |
 
-One-off overrides: `Seppi --port 8004 --drafter dflash2`, `Seppi -y` (skip the setup review), `Seppi -q` (don't launch an AI CLI after starting).
+One-off overrides: `Seppi --port 8004 --drafter dflash2`, `Seppi -y` (skip the setup review), `Seppi -q` (don't launch an AI CLI after starting), `Seppi --dry-run` (print the exact command, start nothing).
+
+### Server lifetime vs. the AI CLI
+
+By default the Seppia server **stops automatically when the AI CLI exits** (like Copilot closing). Toggle this with
+`Seppi config` → "Stop server when the AI CLI closes" (on/off), or turn it off to keep the server warm between sessions.
 
 ## Interactive picker
 

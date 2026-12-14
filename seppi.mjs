@@ -66,6 +66,7 @@ const DEFAULTS = {
   extraArgs: '',
   apiKeyPath: path.join(CONFIG_DIR, 'api.key'),
   lastCli: 'copilot',
+  killServerOnExit: true,
 };
 
 let config = { ...DEFAULTS };
@@ -515,15 +516,28 @@ async function launchAiCli() {
     config.lastCli = choice;
     saveConfig();
   }
-  console.log(cyan(`\nLaunching ${bold(choice)} — the Seppia server keeps running in the background.`));
-  console.log(dim(`(stop it later with \`seppi stop\`)`));
-  const cli = spawn(choice, [], { stdio: 'inherit', shell: IS_WIN });
-  cli.on('error', () => {
-    console.error('Could not run ' + choice + '. Is it installed?');
+  console.log(cyan(`\nLaunching ${bold(choice)}…`));
+  if (config.killServerOnExit) {
+    console.log(dim(`(the server stops automatically when ${choice} exits)`));
+  } else {
+    console.log(dim(`(the server keeps running; \`seppi stop\` to stop it manually)`));
+  }
+  await new Promise((resolve) => {
+    let started = true;
+    const cli = spawn(choice, [], { stdio: 'inherit', shell: IS_WIN });
+    cli.on('error', () => {
+      if (started) console.error('Could not run ' + choice + '. Is it installed?');
+      started = false;
+      resolve();
+    });
+    cli.on('exit', resolve);
   });
-  cli.on('exit', () => {
-    console.log(dim('\nSession ended. Server is still running — `seppi stop` to stop it, `seppi` to start a new session.'));
-  });
+  if (!config.killServerOnExit) {
+    console.log(dim('\nSession ended. Server still running — `seppi stop` to stop it, `seppi` to start a new session.'));
+    return;
+  }
+  console.log(dim('\nSession ended — stopping the server.'));
+  await stopServer();
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +798,11 @@ async function cmdConfig() {
       { label: 'Host', description: config.host || '(server default)', value: 'host' },
       { label: 'Port', description: String(config.port), value: 'port' },
       { label: 'API key…', value: 'key' },
+      {
+        label: 'Stop server when the AI CLI closes',
+        description: config.killServerOnExit ? 'on' : 'off (server keeps running)',
+        value: 'onexit',
+      },
       { label: 'Advanced…', value: 'advanced' },
       { label: 'Done', value: '__done__' },
     ], {});
@@ -794,6 +813,7 @@ async function cmdConfig() {
     else if (action === 'host') await pickHost();
     else if (action === 'port') await pickPort();
     else if (action === 'key') await keyMenu();
+    else if (action === 'onexit') { config.killServerOnExit = !config.killServerOnExit; saveConfig(); }
     else if (action === 'advanced') await pickAdvanced();
   }
 }
@@ -819,7 +839,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.0.0'); return;
+    case 'version': console.log('seppi 1.1.0'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
@@ -839,10 +859,7 @@ async function main() {
 
   // --- default flow -------------------------------------------------------
   if (!DRY_RUN && await probeServer()) {
-    console.log(green(`Seppia server is already running on http://127.0.0.1:${config.port}`));
-    syncCopilotEntry();
-    if (!quiet) await launchAiCli();
-    return;
+    return serverControlMenu(quiet);
   }
 
   if (!yes && isTTY && !sub) {
@@ -870,6 +887,44 @@ async function main() {
   syncCopilotEntry();
   if (!ok || quiet) return;
   await launchAiCli();
+}
+
+// Shown when the server is already answering: stop / restart / cli / logs.
+async function serverControlMenu(quiet) {
+  console.log(green(`Seppia server is already running on http://127.0.0.1:${config.port}`));
+  syncCopilotEntry();
+  for (;;) {
+    const action = await pick('Server controls', [
+      { label: 'Launch AI CLI', description: `server stops when the CLI exits: ${config.killServerOnExit ? 'yes' : 'no'}`, value: 'cli' },
+      { label: 'Restart server', description: 'stop and start again', value: 'restart' },
+      { label: 'Stop server', description: 'shut it down and exit', value: 'stop' },
+      { label: 'Show recent logs', value: 'logs' },
+      { label: 'Settings…', value: 'config' },
+      { label: 'Exit (leave server running)', value: 'exit' },
+    ], {});
+    if (!action || action === 'exit') return;
+    if (action === 'cli') {
+      if (quiet) return;
+      await launchAiCli(); // stops the server on exit when configured
+      return;
+    }
+    if (action === 'restart') {
+      await stopServer();
+      await new Promise((r) => setTimeout(r, 1500));
+      const ok = await startServer();
+      if (!ok) { process.exitCode = 1; return; }
+      syncCopilotEntry();
+      if (quiet) return;
+      await launchAiCli();
+      return;
+    }
+    if (action === 'stop') {
+      await stopServer();
+      return;
+    }
+    if (action === 'logs') { tailLog(); }
+    if (action === 'config') { await cmdConfig(); }
+  }
 }
 
 main().catch((err) => {
