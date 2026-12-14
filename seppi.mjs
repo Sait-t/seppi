@@ -23,6 +23,7 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 
 const IS_WIN = process.platform === 'win32';
+let DRY_RUN = false;
 const CONFIG_DIR = process.env.SEPPPI_HOME
   ? path.resolve(process.env.SEPPPI_HOME)
   : path.join(os.homedir(), '.seppi');
@@ -323,27 +324,58 @@ function buildArgs(modelPath) {
   if (config.embedHost) args.push('--embed-host');
   if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
   args.push('--port', String(config.port));
-  if (ensureApiKey()) args.push('--api-key-file', config.apiKeyPath);
+  const keyFile = resolveApiKey(modelPath);
+  if (keyFile) args.push('--api-key-file', keyFile);
   const extra = (config.extraArgs || '').trim();
   if (extra) args.push(...extra.split(/\s+/).filter(Boolean));
   return args;
 }
 
-function ensureApiKey() {
-  const keyFile = expand(config.apiKeyPath);
+// Candidate key files, in priority order: the configured path, then well-known
+// locations (the seppia-runner extension's default, and next to the model).
+function knownKeyFiles(modelPath) {
+  const list = [];
+  const configured = expand(config.apiKeyPath || '');
+  if (configured) list.push(configured);
+  list.push(path.join(os.homedir(), 'AI', 'Seppia', 'api.key'));
+  if (modelPath) {
+    let dir;
+    try {
+      dir = fs.statSync(modelPath).isDirectory() ? modelPath : path.dirname(modelPath);
+    } catch { dir = path.dirname(modelPath); }
+    list.push(path.join(dir, 'api.key'));
+  }
+  return [...new Set(list)];
+}
+
+// Returns an existing key file if one is found anywhere known, otherwise
+// generates a fresh key at the configured location. Adoption matters: a key
+// file already in use (by the VS Code extension, Copilot, or a running server)
+// must win over generating a second, incompatible key.
+function resolveApiKey(modelPath) {
+  for (const candidate of knownKeyFiles(modelPath)) {
+    try {
+      if (fs.existsSync(candidate)) {
+        if (candidate !== expand(config.apiKeyPath || '')) {
+          config.apiKeyPath = candidate;
+          saveConfig();
+        }
+        return candidate;
+      }
+    } catch { /* skip unreadable candidate */ }
+  }
+  const target = expand(config.apiKeyPath || DEFAULTS.apiKeyPath);
   try {
-    if (!fs.existsSync(keyFile)) {
-      fs.mkdirSync(path.dirname(keyFile), { recursive: true });
-      fs.writeFileSync(keyFile, 'sk-' + crypto.randomBytes(24).toString('hex') + '\n');
-    }
-    return true;
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, 'sk-' + crypto.randomBytes(24).toString('hex') + '\n');
+    return target;
   } catch {
-    return false;
+    return null;
   }
 }
 
 async function startServer() {
-  if (await probeServer()) {
+  if (!DRY_RUN && await probeServer()) {
     console.log(yellow('A server is already answering on port ' + config.port + ' — adopting it.'));
     return true;
   }
@@ -368,9 +400,19 @@ async function startServer() {
   }
   const args = buildArgs(modelPath);
 
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${config.contextSize === 0 ? 'auto' : config.contextSize} port=${config.port}`));
+  const keyIdx = args.indexOf('--api-key-file');
+  const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
+  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${config.contextSize === 0 ? 'auto' : config.contextSize} port=${config.port} host=${config.host || '(default)'}`));
+  console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
+
+  if (DRY_RUN) {
+    console.log(yellow('dry run — not starting the server. Command would be:'));
+    console.log(dim('  seppia ' + args.join(' ')));
+    return true;
+  }
+
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
 
   if (IS_WIN) {
     const quote = (s) => (/\s/.test(s) || s === '' ? `"${s}"` : s);
@@ -602,21 +644,26 @@ function copyToClipboard(text) {
 }
 
 async function keyMenu() {
-  ensureApiKey();
-  const keyFile = expand(config.apiKeyPath);
+  const keyFile = resolveApiKey(expand(config.modelPath || ''));
+  if (!keyFile) { console.error('Could not create or find an API key file.'); return; }
   let key = '';
   try { key = fs.readFileSync(keyFile, 'utf8').trim(); } catch { /* ignore */ }
-  const action = await pick('API key', [
-    { label: 'Copy key to clipboard', description: key ? key.slice(0, 12) + '…' : '(none)', value: 'copy' },
-    { label: 'Regenerate key', description: 'new random sk-… key', value: 'regen' },
+  const action = await pick(`API key  (${keyFile})`, [
+    { label: 'Copy key to clipboard', description: key ? key.slice(0, 8) + '…' + key.slice(-4) : '(none)', value: 'copy' },
+    { label: 'Show key', description: 'print the full key', value: 'show' },
+    { label: 'Regenerate key', description: 'new random sk-… key (clients must re-auth)', value: 'regen' },
     { label: 'Set custom key', value: 'set' },
-    { label: 'Change key file location', description: keyFile, value: 'move' },
+    { label: 'Change key file location', description: 'move to a different path', value: 'move' },
     { label: 'Back', value: '__back__' },
   ], {});
   if (!action || action === '__back__') return;
   if (action === 'copy') {
     const ok = copyToClipboard(key);
-    console.log(ok ? green('Copied to clipboard.') : key);
+    console.log(ok ? green('Copied to clipboard: ' + key) : key);
+    return;
+  }
+  if (action === 'show') {
+    console.log(key || '(empty key file)');
     return;
   }
   if (action === 'regen') {
@@ -708,7 +755,8 @@ Options:
   --ctx N         Override context tokens (0 = auto)
   --model PATH    Override the model path
   -y, --yes       Skip settings review; start with remembered settings
-  -q, --quiet     Do not launch the AI CLI afterwards`);
+  -q, --quiet     Do not launch the AI CLI afterwards
+  --dry-run       Print the exact seppia command and exit without starting`);
 }
 
 function applyFlags(argv) {
@@ -720,6 +768,7 @@ function applyFlags(argv) {
     else if (a === '--drafter') config.drafter = argv[++i] || config.drafter;
     else if (a === '--ctx') config.contextSize = Number(argv[++i]) || 0;
     else if (a === '--model') config.modelPath = argv[++i] || config.modelPath;
+    else if (a === '--dry-run' || a === '-n') DRY_RUN = true;
     else out.push(a);
   }
   saveConfig();
@@ -789,7 +838,7 @@ async function main() {
   }
 
   // --- default flow -------------------------------------------------------
-  if (await probeServer()) {
+  if (!DRY_RUN && await probeServer()) {
     console.log(green(`Seppia server is already running on http://127.0.0.1:${config.port}`));
     syncCopilotEntry();
     if (!quiet) await launchAiCli();
