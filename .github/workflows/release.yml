@@ -17,23 +17,28 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install build deps
+        run: npm install --no-audit --no-fund
       - name: Build single-file exe
         run: node build-exe.mjs --out seppi.exe
       - name: Package installer
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item seppi.exe dist\
-          Copy-Item seppi.mjs,package.json,README.md,build-exe.mjs -Destination dist\
-          Copy-Item scripts dist -Recurse
-          if (Test-Path LICENSE) { Copy-Item LICENSE dist\ }
-          Compress-Archive -Path dist\* -DestinationPath seppi-installer.zip
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item seppi.exe, seppi.mjs, package.json, README.md, LICENSE, build-exe.mjs package\
+          New-Item -ItemType Directory -Force -Path package\build | Out-Null
+          Copy-Item seppi.mjs, build-exe.mjs, package.json package\build\
+          Copy-Item scripts\install.ps1 package\
+          Compress-Archive -Path package\* -DestinationPath seppi-installer.zip
       - name: Create release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = '${{ github.ref_name }}'
+          $notes = "Interactive CLI launcher for the Seppia server. Unzip and run install.ps1, then type Seppi in PowerShell."
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "Seppi $tag" --notes "Interactive Seppia server launcher. Unzip and run install.ps1." dist\seppi.exe 2>$null
+            gh release create $tag --title "Seppi $tag" --notes $notes 2>$null
           }
           gh release upload $tag seppi-installer.zip --clobber
