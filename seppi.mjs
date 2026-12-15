@@ -469,12 +469,13 @@ async function startServer() {
 
   if (IS_WIN) {
     const quote = (s) => (/\s/.test(s) || s === '' ? `"${s}"` : s);
-    const cmdLine = [quote(exe), ...args.map(quote)].join(' ')
+    const server = [quote(exe), ...args.map(quote)].join(' ')
       + ` >> "${LOG_FILE}" 2>&1`;
-    // `detached` is required so the server outlives Seppi. It also gives the
-    // child its own console, which Windows shows on top of the launching shell;
-    // `windowsHide` keeps that console from stealing focus.
-    const child = spawn('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+    // `detached` keeps the server alive after Seppi exits, but on its own it
+    // gives the child a console that Windows raises over the launching shell.
+    // Handing that console to `start /min` parks the window in the taskbar
+    // instead of covering the terminal.
+    const child = spawn('cmd.exe', ['/d', '/s', '/c', `start /min cmd /d /c "${server}"`], {
       detached: true,
       stdio: 'ignore',
       cwd: path.dirname(path.resolve(modelPath)),
@@ -1107,7 +1108,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.5.2'); return;
+    case 'version': console.log('seppi 1.5.3'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
