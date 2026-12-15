@@ -23,6 +23,12 @@ Copy-Item (Join-Path $Root 'README.md') $Staging
 Copy-Item (Join-Path $Root 'build-exe.mjs') $Staging
 Copy-Item (Join-Path $Root 'scripts') $Staging -Recurse
 Copy-Item (Join-Path $Staging 'scripts\install.ps1') $Staging  # keep as-is
+# install.sh must keep LF endings so it stays runnable on Linux.
+$sh = Join-Path $Staging 'scripts\install.sh'
+if (Test-Path $sh) {
+  $text = [IO.File]::ReadAllText($sh) -replace "`r`n", "`n"
+  [IO.File]::WriteAllText($sh, $text)
+}
 # install.ps1 expects sources next to it; run from scripts/ or repo root.
 Copy-Item (Join-Path $Root 'LICENSE') $Staging -ErrorAction SilentlyContinue
 

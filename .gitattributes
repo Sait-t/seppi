@@ -1,0 +1,2 @@
+# Keep shell scripts LF so they stay runnable on Linux/macOS checkouts.
+*.sh text eol=lf

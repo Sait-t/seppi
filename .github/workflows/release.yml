@@ -28,7 +28,7 @@ jobs:
           Copy-Item seppi.exe, seppi.mjs, package.json, README.md, LICENSE, build-exe.mjs package\
           New-Item -ItemType Directory -Force -Path package\build | Out-Null
           Copy-Item seppi.mjs, build-exe.mjs, package.json package\build\
-          Copy-Item scripts\install.ps1 package\
+          Copy-Item scripts\install.ps1, scripts\install.sh package\
           Compress-Archive -Path package\* -DestinationPath seppi-installer.zip
       - name: Create release
         shell: pwsh

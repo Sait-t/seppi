@@ -67,6 +67,8 @@ const DEFAULTS = {
   port: 8003,
   quant: 'kv=seal2',
   embedHost: true,
+  // Vision tower: '' = server default (auto), otherwise on|off|auto|<path>.
+  vision: '',
   vramBudget: '',
   extraArgs: '',
   apiKeyPath: path.join(CONFIG_DIR, 'api.key'),
@@ -316,16 +318,24 @@ function findSeppiaExe() {
   if (config.seppiaExe) {
     try { if (fs.existsSync(config.seppiaExe)) return config.seppiaExe; } catch { /* ignore */ }
   }
-  const fromPath = spawnSync('where.exe', ['seppia'], { encoding: 'utf8' });
-  if (fromPath.status === 0) {
-    const first = fromPath.stdout.split(/\r?\n/).find(Boolean);
-    if (first && fs.existsSync(first.trim())) return first.trim();
+  const r = spawnSync(IS_WIN ? 'where.exe' : 'which', ['seppia'], { encoding: 'utf8' });
+  if (r.status === 0) {
+    const first = (r.stdout || '').split(/\r?\n/).find(Boolean);
+    if (first && first.trim() && fs.existsSync(first.trim())) return first.trim();
   }
-  const candidates = [
-    path.join(os.homedir(), 'AppData', 'Local', 'seppia', 'bin', 'seppia.exe'),
-    path.join(os.homedir(), '.local', 'bin', 'seppia'),
-    '/usr/local/bin/seppia',
-  ];
+  const candidates = IS_WIN
+    ? [
+      path.join(os.homedir(), 'AppData', 'Local', 'seppia', 'bin', 'seppia.exe'),
+      path.join(os.homedir(), '.local', 'bin', 'seppia'),
+      '/usr/local/bin/seppia',
+    ]
+    : [
+      path.join(os.homedir(), '.local', 'bin', 'seppia'),
+      path.join(os.homedir(), '.cargo', 'bin', 'seppia'),
+      '/usr/local/bin/seppia',
+      '/usr/bin/seppia',
+      '/opt/seppia/seppia',
+    ];
   for (const c of candidates) {
     try { if (fs.existsSync(c)) return c; } catch { /* ignore */ }
   }
@@ -344,6 +354,9 @@ function buildArgs(modelPath) {
   }
   if (config.quant) args.push('--quant', config.quant);
   args.push('--ctx', config.contextSize > 0 ? String(config.contextSize) : 'auto');
+  // Seppia only accepts the value glued on: `--vision=off`, not `--vision off`.
+  const vision = String(config.vision || '').trim();
+  if (vision) args.push(`--vision=${vision}`);
   if (config.embedHost) args.push('--embed-host');
   if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
   args.push('--port', String(config.port));
@@ -425,7 +438,7 @@ async function startServer() {
 
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
-  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${config.contextSize === 0 ? 'auto' : config.contextSize} port=${config.port} host=${config.host || '(default)'}`));
+  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${config.contextSize === 0 ? 'auto' : config.contextSize} vision=${config.vision || 'auto'} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
 
@@ -454,6 +467,9 @@ async function startServer() {
       stdio: 'ignore',
       cwd: path.dirname(path.resolve(modelPath)),
       windowsVerbatimArguments: true,
+      // No console window for the server: it would pop up on top of the shell
+      // that started Seppi (and Windows ignoring --help output there anyway).
+      windowsHide: true,
     });
     child.unref();
   } else {
@@ -477,7 +493,18 @@ async function stopServer() {
       'if ($c) { $c | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }; \'stopped\' } else { \'none\' }';
     r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8' });
   } else {
-    r = spawnSync('sh', ['-c', `lsof -ti tcp:${config.port} 2>/dev/null | xargs -r kill; echo done`], { encoding: 'utf8' });
+    // lsof is missing on minimal Linux installs — fall back to fuser, then ss.
+    const sh = [
+      'if command -v lsof >/dev/null 2>&1; then',
+      'lsof -ti tcp:' + config.port + ' 2>/dev/null | xargs -r kill;',
+      'elif command -v fuser >/dev/null 2>&1; then',
+      'fuser -k -n tcp ' + config.port + ' >/dev/null 2>&1;',
+      'elif command -v ss >/dev/null 2>&1; then',
+      'ss -lptnH "sport = :' + config.port + '" 2>/dev/null | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -u | xargs -r kill;',
+      'fi',
+      'echo done',
+    ].join('\n');
+    r = spawnSync('sh', ['-c', sh], { encoding: 'utf8' });
   }
   const out = ((r.stdout || '') + (r.stderr || '')).trim();
   if (out.includes('stopped')) {
@@ -660,6 +687,27 @@ async function pickHost() {
   saveConfig();
 }
 
+async function pickVision() {
+  const current = String(config.vision || '');
+  const items = [
+    { label: 'auto', description: 'server decides (seppia default)', value: 'auto' },
+    { label: 'on', description: 'always load the vision tower', value: 'on' },
+    { label: 'off', description: 'never load it — saves VRAM/RAM', value: 'off' },
+    { label: 'custom mmproj path…', description: 'mmproj-*.gguf or safetensors dir', value: '__custom__' },
+  ];
+  const v = await pick('Vision tower', items, { current: current || undefined });
+  if (v === undefined) return;
+  let next = v;
+  if (v === '__custom__') {
+    const t = await promptText('mmproj path (empty = omit --vision):', current,
+      (x) => (!x || fs.existsSync(expand(x))) ? null : 'path not found');
+    if (t === undefined) return;
+    next = t ? expand(t) : '';
+  }
+  config.vision = next;
+  saveConfig();
+}
+
 async function pickPort() {
   const t = await promptText(`Port (current ${config.port}):`, String(config.port),
     (x) => (/^\d+$/.test(x) && +x > 0 && +x < 65536) ? null : 'invalid port');
@@ -706,8 +754,18 @@ function copyToClipboard(text) {
       const r = spawnSync('clip', [], { input: text });
       return r.status === 0;
     }
-    spawnSync('pbcopy', [], { input: text });
-    return true;
+    if (process.platform === 'darwin') {
+      return spawnSync('pbcopy', [], { input: text }).status === 0;
+    }
+    // Linux: Wayland first, then X11.
+    for (const [cmd, args] of [
+      ['wl-copy', []],
+      ['xclip', ['-selection', 'clipboard']],
+      ['xsel', ['--clipboard', '--input']],
+    ]) {
+      if (spawnSync(cmd, args, { input: text }).status === 0) return true;
+    }
+    return false;
   } catch { return false; }
 }
 
@@ -763,11 +821,25 @@ async function keyMenu() {
 // chatLanguageModels.json sync (keeps VS Code Copilot pointed at the server)
 // ---------------------------------------------------------------------------
 
+// Platform-specific chatLanguageModels.json: %APPDATA% on Windows,
+// ~/Library/Application Support on macOS, ~/.config on Linux.
+function copilotConfigFile() {
+  const home = os.homedir();
+  if (IS_WIN) {
+    const appData = process.env.APPDATA;
+    return appData ? path.join(appData, 'Code', 'User', 'chatLanguageModels.json') : null;
+  }
+  if (process.platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'Code', 'User', 'chatLanguageModels.json');
+  }
+  const base = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+  return path.join(base, 'Code', 'User', 'chatLanguageModels.json');
+}
+
 function syncCopilotEntry() {
   if (!config.syncCopilot) return;
-  const appData = process.env.APPDATA;
-  if (!appData) return;
-  const file = path.join(appData, 'Code', 'User', 'chatLanguageModels.json');
+  const file = copilotConfigFile();
+  if (!file) return;
   try {
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
     const models = Array.isArray(data) ? data : (data.models || []);
@@ -820,6 +892,7 @@ Options:
   --port N        Override the port for this run
   --host ADDR     Override the bind address for this run
   --drafter D     Override the drafter (mtp|dflash2|auto|none|dspark|suffix|hybrid)
+  --vision V      Vision tower: auto|on|off|PATH (or --no-vision to disable)
   --ctx N         Override context tokens (0 = auto)
   --model PATH    Override the model path
   -y, --yes       Skip settings review; start with remembered settings
@@ -834,6 +907,9 @@ function applyFlags(argv) {
     if (a === '--port') config.port = Number(argv[++i]) || config.port;
     else if (a === '--host') config.host = argv[++i] ?? '';
     else if (a === '--drafter') config.drafter = argv[++i] || config.drafter;
+    else if (a === '--vision') config.vision = argv[++i] || config.vision;
+    else if (a.startsWith('--vision=')) config.vision = a.slice('--vision='.length);
+    else if (a === '--no-vision') config.vision = 'off';
     else if (a === '--ctx') config.contextSize = Number(argv[++i]) || 0;
     else if (a === '--model') config.modelPath = argv[++i] || config.modelPath;
     else if (a === '--dry-run' || a === '-n') DRY_RUN = true;
@@ -851,6 +927,7 @@ async function cmdConfig() {
       { label: 'Context size', description: config.contextSize === 0 ? 'auto' : fmtCtx(config.contextSize), value: 'ctx' },
       { label: 'Host', description: config.host || '(server default)', value: 'host' },
       { label: 'Port', description: String(config.port), value: 'port' },
+      { label: 'Vision tower', description: String(config.vision || '') || 'auto (server default)', value: 'vision' },
       { label: 'API key…', value: 'key' },
       {
         label: 'Stop server when the agent exits',
@@ -866,6 +943,7 @@ async function cmdConfig() {
     else if (action === 'ctx') await pickCtx();
     else if (action === 'host') await pickHost();
     else if (action === 'port') await pickPort();
+    else if (action === 'vision') await pickVision();
     else if (action === 'key') await keyMenu();
     else if (action === 'onexit') { config.killServerOnExit = !config.killServerOnExit; saveConfig(); }
     else if (action === 'advanced') await pickAdvanced();
@@ -893,7 +971,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.3.0'); return;
+    case 'version': console.log('seppi 1.4.0'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
