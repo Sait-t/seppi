@@ -471,15 +471,17 @@ async function startServer() {
     const quote = (s) => (/\s/.test(s) || s === '' ? `"${s}"` : s);
     const cmdLine = [quote(exe), ...args.map(quote)].join(' ')
       + ` >> "${LOG_FILE}" 2>&1`;
+    // `detached` is required so the server outlives Seppi. It also gives the
+    // child its own console, which Windows shows on top of the launching shell;
+    // `windowsHide` keeps that console from stealing focus.
     const child = spawn('cmd.exe', ['/d', '/s', '/c', cmdLine], {
       detached: true,
       stdio: 'ignore',
       cwd: path.dirname(path.resolve(modelPath)),
       windowsVerbatimArguments: true,
-      // No console window for the server: it would pop up on top of the shell
-      // that started Seppi (and Windows ignoring --help output there anyway).
       windowsHide: true,
     });
+    child.on('error', () => {});
     child.unref();
   } else {
     const out = fs.openSync(LOG_FILE, 'a');
@@ -817,7 +819,6 @@ async function pickPort() {
 
 async function pickAdvanced() {
   const action = await pick('Advanced', [
-    { label: 'Quantization (full spec)', description: config.quant || '(none)', value: 'quant' },
     { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
     { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
@@ -825,10 +826,7 @@ async function pickAdvanced() {
     { label: 'Back', value: '__back__' },
   ], { current: null });
   if (!action || action === '__back__') return;
-  if (action === 'quant') {
-    const t = await promptText('Quant spec (e.g. kv=seal2, empty = omit):', config.quant || '');
-    if (t !== undefined) { config.quant = t; saveConfig(); }
-  } else if (action === 'embed') {
+  if (action === 'embed') {
     config.embedHost = !config.embedHost; saveConfig();
   } else if (action === 'vram') {
     const t = await promptText('VRAM cap (e.g. 8gb, empty = omit):', config.vramBudget || '');
@@ -1109,7 +1107,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.5.1'); return;
+    case 'version': console.log('seppi 1.5.2'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
