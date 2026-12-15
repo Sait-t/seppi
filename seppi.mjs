@@ -67,6 +67,11 @@ const DEFAULTS = {
   port: 8003,
   quant: 'kv=seal2',
   embedHost: true,
+  // Wire format Copilot uses for this server (chatLanguageModels.json).
+  apiType: 'chat-completions',
+  // 0 = don't pass --thinking-answer-reserve; '' = don't pass --thinking-loop-guard.
+  thinkingReserve: 0,
+  thinkingGuard: '',
   // Vision tower: '' = server default (auto), otherwise on|off|auto|<path>.
   vision: '',
   vramBudget: '',
@@ -354,7 +359,11 @@ function buildArgs(modelPath) {
   }
   if (config.quant) args.push('--quant', config.quant);
   args.push('--ctx', config.contextSize > 0 ? String(config.contextSize) : 'auto');
-  // Seppia only accepts the value glued on: `--vision=off`, not `--vision off`.
+  // Seppia wants the value glued on for these: `--vision=off`, not `--vision off`.
+  const reserve = Number(config.thinkingReserve) || 0;
+  if (reserve > 0) args.push(`--thinking-answer-reserve=${reserve}`);
+  const guard = String(config.thinkingGuard || '').trim();
+  if (guard) args.push(`--thinking-loop-guard=${guard}`);
   const vision = String(config.vision || '').trim();
   if (vision) args.push(`--vision=${vision}`);
   if (config.embedHost) args.push('--embed-host');
@@ -687,6 +696,87 @@ async function pickHost() {
   saveConfig();
 }
 
+async function pickKv() {
+  // Seppia's kv component formats; the current value may be a custom spec, so
+  // unknown values are offered as-is alongside the presets.
+  const presets = ['seal2', 'seal3', 'seal4', 'seal42', 'tq3', 'tq4', 'k8v4', 'fp8', 'int8', 'int4', 'fp4', 'bf16'];
+  const current = String(config.quant || '').trim();
+  const items = presets.map((k) => ({
+    label: k,
+    description: current === `kv=${k}` ? 'current' : '',
+    value: `kv=${k}`,
+  }));
+  items.push({ label: '(custom…)', description: 'full --quant spec', value: '__custom__' });
+  items.push({ label: '(omit --quant)', description: 'profile default', value: '' });
+  const v = await pick('KV cache quantization', items, { current: current || undefined });
+  if (v === undefined) return;
+  if (v === '__custom__') {
+    const t = await promptText('Quant spec (e.g. kv=seal2,dense=int8; empty = omit):', current);
+    if (t === undefined) return;
+    config.quant = t.trim();
+  } else {
+    config.quant = v;
+  }
+  saveConfig();
+}
+
+async function pickThinking() {
+  const reserve = Number(config.thinkingReserve) || 0;
+  const guard = String(config.thinkingGuard || '');
+  const action = await pick('Thinking controls', [
+    {
+      label: 'Answer reserve',
+      description: reserve > 0 ? `${reserve} tokens` : 'off (seppia default)',
+      value: 'reserve',
+    },
+    {
+      label: 'Loop guard',
+      description: guard || 'default (not passed)',
+      value: 'guard',
+    },
+    { label: 'Back', value: '__back__' },
+  ], {});
+  if (!action || action === '__back__') return;
+  if (action === 'reserve') {
+    const t = await promptText('Reserve tokens (0 = off, e.g. 512):', String(reserve),
+      (x) => /^\d+$/.test(x) ? null : 'enter a non-negative integer');
+    if (t === undefined) return;
+    config.thinkingReserve = Number(t);
+  } else if (action === 'guard') {
+    const v = await pick('Loop guard', [
+      { label: 'default', description: 'do not pass the flag (seppia default: off)', value: '' },
+      { label: 'off', description: '--thinking-loop-guard=off', value: 'off' },
+      { label: 'on', description: '--thinking-loop-guard=on (repeats close thinking)', value: 'on' },
+    ], { current: guard || 'default' });
+    if (v === undefined) return;
+    config.thinkingGuard = v;
+  }
+  saveConfig();
+}
+
+const API_TYPES = ['chat-completions', 'responses', 'messages'];
+
+function apiPath(apiType) {
+  return apiType === 'messages' ? '/v1/messages' : `/v1/${apiType}`;
+}
+
+async function pickApiType() {
+  const descriptions = {
+    'chat-completions': 'OpenAI Chat Completions',
+    'responses': 'OpenAI Responses API',
+    'messages': 'Anthropic Messages',
+  };
+  const items = API_TYPES.map((t) => ({
+    label: t,
+    description: descriptions[t],
+    value: t,
+  }));
+  const v = await pick('Copilot API type', items, { current: config.apiType });
+  if (v === undefined) return;
+  config.apiType = v;
+  saveConfig();
+}
+
 async function pickVision() {
   const current = String(config.vision || '');
   const items = [
@@ -717,6 +807,7 @@ async function pickPort() {
 async function pickAdvanced() {
   const action = await pick('Advanced', [
     { label: 'Quantization', description: config.quant || '(none)', value: 'quant' },
+    { label: 'KV cache quant', description: config.quant || '(profile default)', value: 'kv' },
     { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
     { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
@@ -727,6 +818,8 @@ async function pickAdvanced() {
   if (action === 'quant') {
     const t = await promptText('Quant spec (e.g. kv=seal2, empty = omit):', config.quant || '');
     if (t !== undefined) { config.quant = t; saveConfig(); }
+  } else if (action === 'kv') {
+    await pickKv();
   } else if (action === 'embed') {
     config.embedHost = !config.embedHost; saveConfig();
   } else if (action === 'vram') {
@@ -858,6 +951,19 @@ function syncCopilotEntry() {
         if (m.maxInputTokens !== config.contextSize - out) { m.maxInputTokens = config.contextSize - out; changed = true; }
         if (m.maxOutputTokens !== out) { m.maxOutputTokens = out; changed = true; }
       }
+      // Keep the wire format (and its reasoningEffortFormat) in sync.
+      const apiType = API_TYPES.includes(config.apiType) ? config.apiType : 'chat-completions';
+      const portPort = config.port ? `:${config.port}` : '';
+      const host = (m.url && new URL(m.url, 'http://x').hostname) || '127.0.0.1';
+      const wantUrl = `http://${host}${portPort}${apiPath(apiType)}`;
+      if (m.url !== wantUrl) { m.url = wantUrl; changed = true; }
+      if (m.reasoningEffortFormat !== apiType) { m.reasoningEffortFormat = apiType; changed = true; }
+    }
+    for (const entry of Array.isArray(data) ? data : []) {
+      if (entry && entry.name === 'Seppia' && entry.apiType !== (API_TYPES.includes(config.apiType) ? config.apiType : 'chat-completions')) {
+        entry.apiType = API_TYPES.includes(config.apiType) ? config.apiType : 'chat-completions';
+        changed = true;
+      }
     }
     if (changed) {
       fs.writeFileSync(file, JSON.stringify(data, null, 2));
@@ -893,6 +999,10 @@ Options:
   --host ADDR     Override the bind address for this run
   --drafter D     Override the drafter (mtp|dflash2|auto|none|dspark|suffix|hybrid)
   --vision V      Vision tower: auto|on|off|PATH (or --no-vision to disable)
+  --kv-spec S     KV quantization preset (seal2|seal3|seal4|seal42|tq3|tq4|k8v4|fp8|int8|int4|fp4|bf16)
+  --reserve N     Reserve N tokens for the final answer (--thinking-answer-reserve)
+  --guard G       Thinking loop guard: on|off|N (default: not passed)
+  --api-type T    Copilot wire format: chat-completions|responses|messages
   --ctx N         Override context tokens (0 = auto)
   --model PATH    Override the model path
   -y, --yes       Skip settings review; start with remembered settings
@@ -910,6 +1020,10 @@ function applyFlags(argv) {
     else if (a === '--vision') config.vision = argv[++i] || config.vision;
     else if (a.startsWith('--vision=')) config.vision = a.slice('--vision='.length);
     else if (a === '--no-vision') config.vision = 'off';
+    else if (a === '--kv-spec') config.quant = `kv=${(argv[++i] || '').trim()}`;
+    else if (a === '--reserve') config.thinkingReserve = Number(argv[++i]) || 0;
+    else if (a === '--guard') config.thinkingGuard = String(argv[++i] || '').trim();
+    else if (a === '--api-type') config.apiType = (argv[++i] || '').trim() || config.apiType;
     else if (a === '--ctx') config.contextSize = Number(argv[++i]) || 0;
     else if (a === '--model') config.modelPath = argv[++i] || config.modelPath;
     else if (a === '--dry-run' || a === '-n') DRY_RUN = true;
@@ -928,6 +1042,16 @@ async function cmdConfig() {
       { label: 'Host', description: config.host || '(server default)', value: 'host' },
       { label: 'Port', description: String(config.port), value: 'port' },
       { label: 'Vision tower', description: String(config.vision || '') || 'auto (server default)', value: 'vision' },
+      { label: 'KV cache quant', description: config.quant || '(profile default)', value: 'kv' },
+      {
+        label: 'Thinking controls',
+        description: [
+          config.thinkingReserve > 0 ? `reserve ${config.thinkingReserve}` : 'reserve off',
+          config.thinkingGuard ? `guard ${config.thinkingGuard}` : 'guard default',
+        ].join(', '),
+        value: 'thinking',
+      },
+      { label: 'Copilot API type', description: config.apiType, value: 'apitype' },
       { label: 'API key…', value: 'key' },
       {
         label: 'Stop server when the agent exits',
@@ -944,6 +1068,9 @@ async function cmdConfig() {
     else if (action === 'host') await pickHost();
     else if (action === 'port') await pickPort();
     else if (action === 'vision') await pickVision();
+    else if (action === 'kv') await pickKv();
+    else if (action === 'thinking') await pickThinking();
+    else if (action === 'apitype') await pickApiType();
     else if (action === 'key') await keyMenu();
     else if (action === 'onexit') { config.killServerOnExit = !config.killServerOnExit; saveConfig(); }
     else if (action === 'advanced') await pickAdvanced();
