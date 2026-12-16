@@ -1,5 +1,7 @@
 # Seppi
 
+![Seppi demo](docs/demo.gif)
+
 Run `Seppi` in PowerShell (or any terminal) to start your local [Seppia](https://github.com/sfumato-ai/seppia) inference server with an interactive setup — model, drafter, context size, host, API key — then pick which coding agent to use: GitHub Copilot, Claude Code, OpenAI Codex, Gemini CLI, OpenCode, and more. Installed agents are shown bright; missing ones are grayed out. Everything you choose is remembered.
 
 ```
