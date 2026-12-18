@@ -10,10 +10,6 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Zip = Join-Path $env:TEMP "seppi-$Tag.zip"
 $Staging = Join-Path $env:TEMP "seppi-$Tag"
 
-Write-Host "Building exe…"
-node (Join-Path $Root 'build-exe.mjs') --out (Join-Path $Staging 'seppi.exe')
-if ($LASTEXITCODE -ne 0) { exit 1 }
-
 Write-Host 'Staging package…'
 if (Test-Path $Staging) { Remove-Item $Staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
@@ -31,6 +27,10 @@ if (Test-Path $sh) {
 }
 # install.ps1 expects sources next to it; run from scripts/ or repo root.
 Copy-Item (Join-Path $Root 'LICENSE') $Staging -ErrorAction SilentlyContinue
+
+Write-Host "Building exe…"
+node (Join-Path $Root 'build-exe.mjs') --out (Join-Path $Staging 'seppi.exe')
+if ($LASTEXITCODE -ne 0) { exit 1 }
 
 if (Test-Path $Zip) { Remove-Item $Zip -Force }
 Write-Host 'Zipping…'
