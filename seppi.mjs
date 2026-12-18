@@ -777,12 +777,15 @@ function listAgents() {
 
 async function launchAiCli() {
   const agents = listAgents();
-  const items = agents.map((a) => ({
+  let items = agents.map((a) => ({
     label: a.name,
     description: a.desc || '',
     value: a.name,
     enabled: a.enabled,
   }));
+  // Last used agent always sits at the very top.
+  const lastIdx = items.findIndex((it) => it.value === config.lastCli && it.enabled);
+  if (lastIdx > 0) items.unshift(...items.splice(lastIdx, 1));
   items.push({ label: '(other…)', description: 'type a command name', value: '__other__', enabled: true });
   const preferred = config.lastCli && agents.some((a) => a.name === config.lastCli && a.enabled)
     ? config.lastCli : 'copilot';
@@ -1416,7 +1419,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.6.0'); return;
+    case 'version': console.log('seppi 1.6.1'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
