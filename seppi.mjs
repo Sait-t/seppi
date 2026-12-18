@@ -4,6 +4,7 @@
 //   seppi          pick model/drafter/context/host/key, start the server,
 //                  then choose which coding agent to hand it to (default: copilot)
 //   seppi start    just start the server with the last-used (remembered) setup
+//   seppi serve    start only the server — no agent, no settings review
 //   seppi stop     stop the running server
 //   seppi status   is it running? on what port?
 //   seppi config   open the settings picker
@@ -24,6 +25,9 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const IS_WIN = process.platform === 'win32';
 let DRY_RUN = false;
+// Non-persistent context override for this process only (VRAM-fallback path).
+// 0 = use config.contextSize. Never written to config.json.
+let activeCtx = 0;
 const CONFIG_DIR = process.env.SEPPPI_HOME
   ? path.resolve(process.env.SEPPPI_HOME)
   : path.join(os.homedir(), '.seppi');
@@ -415,7 +419,8 @@ function buildArgs(modelPath) {
     }
   }
   if (config.quant) args.push('--quant', config.quant);
-  args.push('--ctx', config.contextSize > 0 ? String(config.contextSize) : 'auto');
+  const ctx = activeCtx > 0 ? activeCtx : config.contextSize;
+  args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
   // Seppia wants the value glued on for these: `--vision=off`, not `--vision off`.
   const reserve = Number(config.thinkingReserve) || 0;
   if (reserve > 0) args.push(`--thinking-answer-reserve=${reserve}`);
@@ -511,7 +516,8 @@ async function startServer() {
 
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
-  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${config.contextSize === 0 ? 'auto' : config.contextSize} vision=${config.vision || 'auto'} port=${config.port} host=${config.host || '(default)'}`));
+  const shownCtx = activeCtx > 0 ? activeCtx : (config.contextSize === 0 ? 'auto' : config.contextSize);
+  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${shownCtx} vision=${config.vision || 'auto'} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
 
@@ -619,7 +625,8 @@ function warmupEngineArgs(modelPath) {
     }
   }
   if (config.quant) args.push('--quant', config.quant);
-  args.push('--ctx', config.contextSize > 0 ? String(config.contextSize) : 'auto');
+  const wctx = activeCtx > 0 ? activeCtx : config.contextSize;
+  args.push('--ctx', wctx > 0 ? String(wctx) : 'auto');
   const vision = String(config.vision || '').trim();
   if (vision) args.push(`--vision=${vision}`);
   if (config.embedHost) args.push('--embed-host');
@@ -721,8 +728,7 @@ async function handleVramShortfall(m) {
   } else if (choice !== 'restart') {
     return;
   }
-  config.contextSize = target;
-  saveConfig();
+  activeCtx = target; // this process only — the saved preference stays untouched
   await stopServer();
   await new Promise((r) => setTimeout(r, 1500));
   await startServer();
@@ -1287,6 +1293,7 @@ Usage: seppi [command] [options]
 Commands:
   (none)      Full flow: verify settings, start server, choose coding agent
   start       Start the server with the remembered settings
+  serve       Start only the server — no settings review, no agent launch
   stop        Stop the running server
   restart     Stop + start
   status      Show what is running
@@ -1411,12 +1418,63 @@ async function cmdStatus() {
     : yellow(`No server on port ${config.port}.`));
 }
 
+// `seppi serve` — server only: no settings review, no agent launch. Starts the
+// server (recovering from VRAM refusals like the normal flow), then follows the
+// log until Ctrl-C. The server itself is detached and keeps running.
+async function cmdServe() {
+  const ok = await startServer();
+  if (!ok || DRY_RUN) { if (!ok) process.exitCode = 1; return; }
+  const model = expand(config.modelPath);
+  const exe = findSeppiaExe() || 'seppia';
+  let outcome = '';
+  for (let i = 0; i < 3; i++) {
+    outcome = await watchStartup();
+    if (outcome === 'retry') continue;
+    break;
+  }
+  if (outcome === 'ready') await warmupServer(model, exe);
+  if (outcome === 'dismissed') {
+    console.log(yellow('No context fits this GPU — server not running.'));
+    process.exitCode = 1;
+    return;
+  }
+  if (outcome === 'timeout') console.log(yellow('No health check within 3 minutes — following the log anyway.'));
+  console.log(green(`Serving on http://127.0.0.1:${config.port} — Ctrl-C stops following, not the server.`));
+  followLog();
+}
+
+// Print new log lines until Ctrl-C, which only ends the tail.
+function followLog() {
+  let pos = 0;
+  try { pos = fs.statSync(LOG_FILE).size; } catch { /* not created yet */ }
+  const stop = () => {
+    clearInterval(timer);
+    console.log(dim('\nStopped following — the server keeps running. `seppi stop` shuts it down.'));
+    process.exit(0);
+  };
+  process.on('SIGINT', stop);
+  const timer = setInterval(() => {
+    try {
+      const size = fs.statSync(LOG_FILE).size;
+      if (size < pos) pos = 0; // truncated/rotated
+      if (size === pos) return;
+      const fd = fs.openSync(LOG_FILE, 'r');
+      try {
+        const buf = Buffer.alloc(size - pos);
+        fs.readSync(fd, buf, 0, buf.length, pos);
+        pos = size;
+        process.stdout.write(buf.toString('utf8'));
+      } finally { fs.closeSync(fd); }
+    } catch { /* log not ready yet */ }
+  }, 1000);
+}
+
 async function main() {
   loadConfig();
   const argv = process.argv.slice(2);
   const cmd = argv[0];
 
-  const known = new Set(['start', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'help', '--help', '-h', 'version']);
+  const known = new Set(['start', 'serve', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'help', '--help', '-h', 'version']);
   let sub = known.has(cmd) ? cmd : '';
   const rest = sub ? argv.slice(1) : argv;
   const flags = applyFlags(rest);
@@ -1425,7 +1483,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.6.2'); return;
+    case 'version': console.log('seppi 1.7.0'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
@@ -1438,6 +1496,7 @@ async function main() {
       models.forEach((m) => console.log(`${m.label}  ${dim(m.path)}`));
       return;
     }
+    case 'serve': return cmdServe();
     case 'ai': return launchAiCli();
     case 'start': break; // fall through to the default flow below
     default: break;      // no subcommand: full interactive flow

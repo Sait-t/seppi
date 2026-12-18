@@ -54,6 +54,7 @@ vision toggle, and agent detection (`which`-based, plus `~/.local/bin`, `~/.carg
 | --- | --- |
 | `Seppi` | Full flow: start the server with the last-used setup, then pick an AI CLI. When the server is already running you get a control menu (launch CLI, restart, stop, logs, settings) |
 | `Seppi start` | Start the server only (remembered settings) |
+| `Seppi serve` | Start only the server — no settings review, no agent; follows the log until Ctrl-C |
 | `Seppi stop` | Stop the running server |
 | `Seppi restart` | Stop + start |
 | `Seppi status` | Is it running? |
@@ -105,7 +106,7 @@ Under **Advanced**:
 - **KV host parking** (`--kv-host-budget`) — off by default (fast path); `auto` or a size like `8gb` lets the KV cache exceed VRAM over PCIe for very long contexts
 - **Warmup prefix** — after the server is up, Seppi runs `seppia warmup` once per config change so turn 1 of every agent session restores a parked KV prefix instead of re-prefilling it
 
-If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically.
+If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically. The smaller context applies to that run only — your saved preference is never overwritten.
 
 Settings live in `~/.seppi/config.json`. The log of the spawned server is `~/.seppi/server.log`.
 
