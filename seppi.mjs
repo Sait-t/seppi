@@ -1014,13 +1014,19 @@ const VRAM_PRESETS = ['auto', '4gb', '8gb', '12gb', '16gb', '24gb'];
 
 async function pickVram() {
   const current = String(config.vramBudget || '');
-  const items = VRAM_PRESETS.map((p) => ({
-    label: p,
-    description: p === 'auto' ? 'use all free VRAM (minus floor)' : `cap VRAM usage at ${p}`,
-    value: p,
-  }));
+  const items = [
+    { label: 'unset', description: "off (fast path) — don't pass --vram-budget", value: '' },
+  ];
+  for (const p of VRAM_PRESETS) {
+    items.push({
+      label: p,
+      description: p === 'auto'
+        ? 'cap at free VRAM — MoE experts spill to host RAM (slower)'
+        : `cap VRAM usage at ${p}`,
+      value: p,
+    });
+  }
   items.push({ label: 'manual…', description: 'type any size+unit, e.g. 10.5gb', value: '__manual__' });
-  items.push({ label: 'unset', description: "don't pass --vram-budget", value: '' });
   const v = await pick('VRAM budget', items, { current: current || undefined });
   if (v === undefined) return;
   let next = v;
@@ -1419,7 +1425,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.6.1'); return;
+    case 'version': console.log('seppi 1.6.2'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
