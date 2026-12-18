@@ -61,6 +61,8 @@ const DEFAULTS = {
   modelPath: '',
   modelFolders: [],
   drafter: 'mtp',
+  // Explicit drafter weights folder (e.g. --drafter-path). '' = auto-discover.
+  drafterPath: '',
   contextSize: 1048576,
   host: '',
   hosts: ['127.0.0.1', '0.0.0.0'],
@@ -75,6 +77,10 @@ const DEFAULTS = {
   // Vision tower: '' = server default (auto), otherwise on|off|auto|<path>.
   vision: '',
   vramBudget: '',
+  // LoRA: loraDir is scanned for adapters; loraAdapters lists explicit paths
+  // (each may carry a :scale suffix, e.g. C:\models\adapters\mylora.gguf:0.8).
+  loraDir: '',
+  loraAdapters: [],
   extraArgs: '',
   apiKeyPath: path.join(CONFIG_DIR, 'api.key'),
   lastCli: 'copilot',
@@ -281,17 +287,48 @@ function listModels() {
 }
 
 function findDrafterPath(modelPath) {
+  // An explicit drafter path (config) always wins.
+  const configured = String(config.drafterPath || '').trim();
+  if (configured) {
+    const p = configured.replace(/^~(?=[\\/]|$)/, os.homedir());
+    try {
+      if (fs.existsSync(path.join(path.resolve(p), 'model.safetensors'))) return path.resolve(p);
+    } catch { /* ignore */ }
+  }
   const dir = fs.existsSync(modelPath) && fs.statSync(modelPath).isDirectory()
     ? modelPath : path.dirname(modelPath);
-  const candidates = [
+
+  // Seppia's own conventions: <MODEL>/dflash2 and <MODEL>-DFlash2 next to it.
+  const direct = [
     path.join(dir, 'dflash2'),
-    path.join(dir, '..', 'Qwen4-35B-A3B-Dflash2'),
-    path.join(dir, '..', 'Qwen4-35B-A3B-dflash2'),
+    `${dir}-DFlash2`,
+    `${dir}-dflash2`,
   ];
-  for (const c of candidates) {
+  for (const c of direct) {
     try {
       if (fs.existsSync(path.join(c, 'model.safetensors'))) return c;
     } catch { /* ignore */ }
+  }
+
+  // Otherwise search: walk up at most 3 levels (so a model in a nested folder
+  // can still find a drafter kept beside its root, e.g. Models\Qwen4-35B-A3B-Dflash2),
+  // then any folder whose name mentions the drafter and that holds weights.
+  let cur = dir;
+  for (let up = 0; up <= 3; up++) {
+    let entries;
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { break; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.')) continue;
+      if (!/dflash/i.test(e.name)) continue;
+      for (const f of ['model.safetensors', 'consolidated.safetensors']) {
+        try {
+          if (fs.existsSync(path.join(cur, e.name, f))) return path.join(cur, e.name);
+        } catch { /* ignore */ }
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
   }
   return undefined;
 }
@@ -299,6 +336,21 @@ function findDrafterPath(modelPath) {
 // ---------------------------------------------------------------------------
 // Server control
 // ---------------------------------------------------------------------------
+
+// List LoRA adapters inside a folder: *.gguf or *.safetensors files, plus any
+// subfolder that looks like a PEFT adapter (has adapter_config.json).
+function listLoraAdapters(dir) {
+  const out = [];
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    if (e.name.startsWith('.')) continue;
+    const full = path.join(dir, e.name);
+    if (e.isFile() && /\.(gguf|safetensors)$/i.test(e.name)) { out.push(full); continue; }
+    if (e.isDirectory() && fs.existsSync(path.join(full, 'adapter_config.json'))) out.push(full);
+  }
+  return out;
+}
 
 function probeServer(timeoutMs = 1500) {
   return new Promise((resolve) => {
@@ -368,6 +420,12 @@ function buildArgs(modelPath) {
   if (vision) args.push(`--vision=${vision}`);
   if (config.embedHost) args.push('--embed-host');
   if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
+  const loraDir = expand(String(config.loraDir || ''));
+  if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
+  for (const entry of config.loraAdapters || []) {
+    const p = expand(String(entry).trim());
+    if (p) args.push('--lora', p);
+  }
   args.push('--port', String(config.port));
   const keyFile = resolveApiKey(modelPath);
   if (keyFile) args.push('--api-key-file', keyFile);
@@ -795,6 +853,8 @@ async function pickVision() {
   const current = String(config.vision || '');
   const items = [
     { label: 'auto', description: 'server decides (seppia default)', value: 'auto' },
+    { label: 'dynamic', description: 'load the tower on demand, unload when idle', value: 'dynamic' },
+    { label: 'resident', description: 'keep the tower loaded in memory', value: 'resident' },
     { label: 'on', description: 'always load the vision tower', value: 'on' },
     { label: 'off', description: 'never load it — saves VRAM/RAM', value: 'off' },
     { label: 'custom mmproj path…', description: 'mmproj-*.gguf or safetensors dir', value: '__custom__' },
@@ -812,6 +872,68 @@ async function pickVision() {
   saveConfig();
 }
 
+const VRAM_PRESETS = ['auto', '4gb', '8gb', '12gb', '16gb', '24gb'];
+
+async function pickVram() {
+  const current = String(config.vramBudget || '');
+  const items = VRAM_PRESETS.map((p) => ({
+    label: p,
+    description: p === 'auto' ? 'use all free VRAM (minus floor)' : `cap VRAM usage at ${p}`,
+    value: p,
+  }));
+  items.push({ label: 'manual…', description: 'type any size+unit, e.g. 10.5gb', value: '__manual__' });
+  items.push({ label: 'unset', description: "don't pass --vram-budget", value: '' });
+  const v = await pick('VRAM budget', items, { current: current || undefined });
+  if (v === undefined) return;
+  let next = v;
+  if (v === '__manual__') {
+    const t = await promptText('VRAM cap (size+unit, e.g. 10.5gb; empty = omit):', current,
+      (x) => (!x || /^\d+(\.\d+)?\s?(b|k|kb|m|mb|g|gb)$/i.test(x.trim())) ? null : 'use a size with unit, e.g. 8gb');
+    if (t === undefined) return;
+    next = t.trim().replace(/\s+/g, '').toLowerCase();
+  }
+  config.vramBudget = next;
+  saveConfig();
+}
+
+async function pickLora() {
+  const mode = await pick('LoRA', [
+    { label: 'pick a folder of adapters', description: 'scan folder for *.gguf / *.safetensors / PEFT dirs', value: 'folder' },
+    { label: 'type adapter paths…', description: 'comma-separated (append :scale)', value: 'paths' },
+    { label: 'clear all adapters', description: 'stop passing --lora', value: 'clear' },
+    { label: 'back', value: '__back__' },
+  ]);
+  if (mode === '__back__' || mode === undefined) return;
+  if (mode === 'clear') { config.loraAdapters = []; saveConfig(); return; }
+  if (mode === 'paths') {
+    const t = await promptText('LoRA paths, comma-separated (optional :scale):', (config.loraAdapters || []).join(', '));
+    if (t === undefined) return;
+    config.loraAdapters = t.split(',').map((s) => s.trim()).filter(Boolean);
+    saveConfig();
+    return;
+  }
+  const dir = await promptText('LoRA folder:', config.loraDir || '', (x) => (fs.existsSync(x) ? null : 'folder not found'));
+  if (dir === undefined || dir === null) return;
+  config.loraDir = dir;
+  const found = listLoraAdapters(dir);
+  if (!found.length) { console.log('No adapters found in that folder.'); return; }
+  // toggle-style multi-select: pick adds/removes until user chooses Done
+  const chosen = [...(config.loraAdapters || [])];
+  for (;;) {
+    const items = found.map((f) => ({
+      label: `${chosen.includes(f) ? '[x] ' : '[ ] '}${path.basename(f)}`,
+      value: f,
+    }));
+    items.push({ label: 'Done', description: `save ${chosen.length} adapter(s)`, value: '__done__' });
+    const sel = await pick(`Adapters in ${path.basename(dir)} (toggle, then Done)`, items);
+    if (sel === undefined || sel === '__done__') break;
+    if (chosen.includes(sel)) chosen.splice(chosen.indexOf(sel), 1);
+    else chosen.push(sel);
+  }
+  config.loraAdapters = chosen;
+  saveConfig();
+}
+
 async function pickPort() {
   const t = await promptText(`Port (current ${config.port}):`, String(config.port),
     (x) => (/^\d+$/.test(x) && +x > 0 && +x < 65536) ? null : 'invalid port');
@@ -822,6 +944,7 @@ async function pickAdvanced() {
   const action = await pick('Advanced', [
     { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
     { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
+    { label: 'LoRA adapters', description: (config.loraAdapters || []).length ? (config.loraAdapters || []).join(', ') : (config.loraDir ? config.loraDir : '(none)'), value: 'lora' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
     { label: 'Model search folders', description: (config.modelFolders || []).join(', ') || defaultModelRoots().join(', '), value: 'folders' },
     { label: 'Back', value: '__back__' },
@@ -830,8 +953,9 @@ async function pickAdvanced() {
   if (action === 'embed') {
     config.embedHost = !config.embedHost; saveConfig();
   } else if (action === 'vram') {
-    const t = await promptText('VRAM cap (e.g. 8gb, empty = omit):', config.vramBudget || '');
-    if (t !== undefined) { config.vramBudget = t; saveConfig(); }
+    await pickVram();
+  } else if (action === 'lora') {
+    await pickLora();
   } else if (action === 'extra') {
     const t = await promptText('Extra raw args:', config.extraArgs || '');
     if (t !== undefined) { config.extraArgs = t; saveConfig(); }
@@ -1005,13 +1129,17 @@ Options:
   --port N        Override the port for this run
   --host ADDR     Override the bind address for this run
   --drafter D     Override the drafter (mtp|dflash2|auto|none|dspark|suffix|hybrid)
-  --vision V      Vision tower: auto|on|off|PATH (or --no-vision to disable)
+  --drafter-path P  Drafter checkpoint directory (for dflash2)
+  --vision V      Vision tower: auto|on|off|resident|dynamic|PATH (or --no-vision to disable)
   --kv-spec S     KV quantization preset (seal2|seal3|seal4|seal42|tq3|tq4|k8v4|fp8|int8|int4|fp4|bf16)
   --reserve N     Reserve N tokens for the final answer (--thinking-answer-reserve)
   --guard G       Thinking loop guard: on|off|N (default: not passed)
   --api-type T    Copilot wire format: chat-completions|responses|messages
   --ctx N         Override context tokens (0 = auto)
   --model PATH    Override the model path
+  --vram-budget S Override VRAM cap (size like 12gb, or auto)
+  --lora P[=:SCALE]  Add a LoRA adapter (repeatable; GGUF or Safetensors)
+  --lora-dir P    Scan a folder for LoRA adapters
   -y, --yes       Skip settings review; start with remembered settings
   -q, --quiet     Do not launch a coding agent afterwards
   --dry-run       Print the exact seppia command and exit without starting`);
@@ -1024,10 +1152,25 @@ function applyFlags(argv) {
     if (a === '--port') config.port = Number(argv[++i]) || config.port;
     else if (a === '--host') config.host = argv[++i] ?? '';
     else if (a === '--drafter') config.drafter = argv[++i] || config.drafter;
+    else if (a === '--drafter-path') config.drafterPath = expand(argv[++i] || config.drafterPath);
     else if (a === '--vision') config.vision = argv[++i] || config.vision;
     else if (a.startsWith('--vision=')) config.vision = a.slice('--vision='.length);
     else if (a === '--no-vision') config.vision = 'off';
-    else if (a === '--kv-spec') config.quant = `kv=${(argv[++i] || '').trim()}`;
+    else if (a === '--vram-budget') config.vramBudget = (argv[++i] || '').trim();
+    else if (a.startsWith('--vram-budget=')) config.vramBudget = a.slice('--vram-budget='.length).trim();
+    else if (a === '--lora') {
+      const v = expand(argv[++i] || '');
+      if (v && !config.loraAdapters.includes(v)) config.loraAdapters.push(v);
+    } else if (a.startsWith('--lora=')) {
+      const v = expand(a.slice('--lora='.length));
+      if (v && !config.loraAdapters.includes(v)) config.loraAdapters.push(v);
+    } else if (a === '--lora-dir' || a.startsWith('--lora-dir=')) {
+      const d = a.startsWith('--lora-dir=') ? a.slice('--lora-dir='.length) : expand(argv[++i] || '');
+      if (d) {
+        config.loraDir = d;
+        for (const f of listLoraAdapters(d)) if (!config.loraAdapters.includes(f)) config.loraAdapters.push(f);
+      }
+    } else if (a === '--kv-spec') config.quant = `kv=${(argv[++i] || '').trim()}`;
     else if (a === '--reserve') config.thinkingReserve = Number(argv[++i]) || 0;
     else if (a === '--guard') config.thinkingGuard = String(argv[++i] || '').trim();
     else if (a === '--api-type') config.apiType = (argv[++i] || '').trim() || config.apiType;
@@ -1108,7 +1251,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.5.3'); return;
+    case 'version': console.log('seppi 1.5.4'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
