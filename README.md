@@ -100,6 +100,13 @@ The CLI mirrors the [seppia-runner VS Code extension](https://github.com/Sait-t/
 - **API key** — generated once in `~/.seppi/api.key` and passed via `--api-key-file` (never visible in the process list)
 - **Port** — default 8003
 
+Under **Advanced**:
+
+- **KV host parking** (`--kv-host-budget`) — off by default (fast path); `auto` or a size like `8gb` lets the KV cache exceed VRAM over PCIe for very long contexts
+- **Warmup prefix** — after the server is up, Seppi runs `seppia warmup` once per config change so turn 1 of every agent session restores a parked KV prefix instead of re-prefilling it
+
+If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically.
+
 Settings live in `~/.seppi/config.json`. The log of the spawned server is `~/.seppi/server.log`.
 
 ### VS Code Copilot sync

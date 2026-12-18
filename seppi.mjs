@@ -77,6 +77,11 @@ const DEFAULTS = {
   // Vision tower: '' = server default (auto), otherwise on|off|auto|<path>.
   vision: '',
   vramBudget: '',
+  // Host-RAM KV parking budget (--kv-host-budget). '' = off (fast path);
+  // 'auto' or a size like '8gb' lets the KV cache exceed VRAM over PCIe.
+  kvHostBudget: '',
+  // Park a warm prefix on NVMe after the server is up (seppia warmup).
+  warmup: true,
   // LoRA: loraDir is scanned for adapters; loraAdapters lists explicit paths
   // (each may carry a :scale suffix, e.g. C:\models\adapters\mylora.gguf:0.8).
   loraDir: '',
@@ -420,6 +425,7 @@ function buildArgs(modelPath) {
   if (vision) args.push(`--vision=${vision}`);
   if (config.embedHost) args.push('--embed-host');
   if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
+  if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
   const loraDir = expand(String(config.loraDir || ''));
   if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
   for (const entry of config.loraAdapters || []) {
@@ -592,6 +598,135 @@ function tailLog(lines = 40) {
   } catch {
     console.log('(no log yet at ' + LOG_FILE + ')');
   }
+}
+
+// ---------------------------------------------------------------------------
+// Startup watch: warm KV prefix + recover from VRAM refusals
+// ---------------------------------------------------------------------------
+
+// Seppia refuses to park prefixes shorter than --min-park-tokens (default
+// 256), so the warmup payload needs a genuinely long system prompt.
+const WARMUP_SYSTEM = 'You are an expert AI coding assistant integrated into Visual Studio Code. You help software engineers write, understand, debug, refactor, and document code across many programming languages, frameworks, and build systems. When answering, prefer clear, idiomatic, production-ready code; explain non-obvious choices briefly; and respect the conventions of the surrounding codebase, including naming, formatting, error handling, and test style. For questions about code, base your answer on what the code actually does, citing the relevant files and symbols rather than guessing. For edits, produce minimal, targeted changes that preserve existing behavior unless a change is explicitly requested. Never invent APIs, files, configuration values, or command-line flags; if something is unknown, say so and propose how to find out. When a task is ambiguous, state your assumptions and proceed with the most reasonable interpretation instead of stalling. Verify that your changes compile and that existing tests still pass before presenting them, and call out any environment-specific steps such as installing dependencies or setting configuration. Prefer simple solutions over clever ones, and delete dead code rather than leaving it commented out. When unsure about a detail, read the relevant source before answering rather than relying on memory. Format responses in Markdown with fenced code blocks that include a language identifier, and keep prose concise unless the user asks for depth.';
+const WARMUP_USER = 'Summarize the main features of the Visual Studio Code editor.';
+
+function warmupEngineArgs(modelPath) {
+  const args = [path.resolve(modelPath)];
+  if (config.drafter && config.drafter !== 'none') {
+    args.push('--drafter', config.drafter);
+    if (config.drafter === 'dflash2') {
+      const dp = findDrafterPath(modelPath);
+      if (dp) args.push('--drafter-path', dp);
+    }
+  }
+  if (config.quant) args.push('--quant', config.quant);
+  args.push('--ctx', config.contextSize > 0 ? String(config.contextSize) : 'auto');
+  const vision = String(config.vision || '').trim();
+  if (vision) args.push(`--vision=${vision}`);
+  if (config.embedHost) args.push('--embed-host');
+  if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
+  return args;
+}
+
+// Park a warm prefix so turn 1 of every session restores instead of
+// re-prefilling. Skipped when the engine+prompt combination is unchanged.
+async function warmupServer(modelPath, exe) {
+  if (config.warmup === false) return;
+  const engineArgs = warmupEngineArgs(modelPath);
+  const key = crypto.createHash('sha256')
+    .update(JSON.stringify({ exe, engineArgs, system: WARMUP_SYSTEM, user: WARMUP_USER }))
+    .digest('hex').slice(0, 32);
+  if (config.warmupKey === key) return;
+  const payloadFile = path.join(CONFIG_DIR, 'warmup.json');
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  fs.writeFileSync(payloadFile, JSON.stringify({
+    messages: [
+      { role: 'system', content: WARMUP_SYSTEM },
+      { role: 'user', content: WARMUP_USER },
+    ],
+    tools: [],
+  }));
+  console.log(cyan('Warming up KV cache (one-time per config change)…'));
+  const r = spawnSync(exe, ['warmup', ...engineArgs, '--messages', payloadFile], { stdio: 'inherit' });
+  if (r.status === 0) {
+    config.warmupKey = key;
+    saveConfig();
+    console.log(green('Warmup done.'));
+  } else {
+    console.log(yellow('Warmup failed (non-fatal) — first responses will be slower.'));
+  }
+}
+
+// Watch the server log after launch: succeed silently once /health answers,
+// or catch the KV-cache VRAM refusal and offer a context that fits.
+// 'retry' means a restart was kicked off — watch again.
+async function watchStartup() {
+  const deadline = Date.now() + 180000;
+  let pos = 0;
+  try { pos = fs.statSync(LOG_FILE).size; } catch { /* not created yet */ }
+  let tail = '';
+  while (Date.now() < deadline) {
+    if (await probeServer(1000)) return 'ready';
+    let buf;
+    try {
+      const size = fs.statSync(LOG_FILE).size;
+      if (size < pos) { pos = 0; tail = ''; } // log truncated/rotated
+      if (size > pos) {
+        const fd = fs.openSync(LOG_FILE, 'r');
+        try {
+          const chunk = Buffer.alloc(Math.min(size - pos, 1 << 20));
+          fs.readSync(fd, chunk, 0, chunk.length, pos);
+          pos = size;
+          tail = (tail + chunk.toString('utf8')).slice(-8192);
+        } finally { fs.closeSync(fd); }
+      }
+    } catch { /* log not writable yet */ }
+    const m = tail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
+    if (m) {
+      return (await handleVramShortfall(m)) ? 'retry' : 'dismissed';
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return 'timeout';
+}
+
+// Seppia refused to start: KV for --ctx does not fit VRAM. Offer the largest
+// context that fits (10% headroom, 4K granularity) and restart if asked.
+// Returns true when a restart was initiated.
+async function handleVramShortfall(m) {
+  const wantTokens = parseInt(m[1], 10);
+  const wantMiB = parseFloat(m[2]);
+  const haveMiB = parseFloat(m[3]);
+  console.log(yellow(`KV needs ${wantMiB} MiB for ${wantTokens} tokens; only ${haveMiB} MiB was free.`));
+  const fit = Math.floor((wantTokens * (haveMiB * 0.9)) / wantMiB / 4096) * 4096;
+  if (fit < 4096) {
+    console.log(yellow('Not even a 4K context fits — free GPU memory and try again.'));
+    return;
+  }
+  if (!isTTY) {
+    console.log(yellow(`Re-run with --ctx ${fit} (or free GPU memory) to start.`));
+    return;
+  }
+  const restartLabel = `Restart with ${fmtCtx(fit)} context`;
+  const choice = await pick('Seppia ran out of VRAM', [
+    { label: restartLabel, description: `~${Math.round(fit * wantMiB / wantTokens)} MiB KV`, value: 'restart' },
+    { label: 'Choose size…', value: 'choose' },
+    { label: 'Dismiss', value: 'dismiss' },
+  ]);
+  let target = fit;
+  if (choice === 'choose') {
+    const items = CTX_PRESETS.map((n, i) => ({ label: CTX_LABELS[i], value: n }));
+    const p = await pick('Context size', items, { current: fit });
+    if (p === undefined) return;
+    target = p;
+  } else if (choice !== 'restart') {
+    return;
+  }
+  config.contextSize = target;
+  saveConfig();
+  await stopServer();
+  await new Promise((r) => setTimeout(r, 1500));
+  await startServer();
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -896,6 +1031,26 @@ async function pickVram() {
   saveConfig();
 }
 
+async function pickKvHost() {
+  const current = String(config.kvHostBudget || '');
+  const items = [
+    { label: 'off / unset', description: "don't pass --kv-host-budget (fast path)", value: '' },
+    { label: 'auto', description: 'seppia sizes host-RAM KV parking itself', value: 'auto' },
+    { label: 'manual…', description: 'cap pinned RAM, e.g. 8gb', value: '__manual__' },
+  ];
+  const v = await pick('KV host parking', items, { current: current || '' });
+  if (v === undefined) return;
+  let next = v;
+  if (v === '__manual__') {
+    const t = await promptText('KV host budget (size+unit, e.g. 8gb; empty = off):', current,
+      (x) => (!x || /^\d+(\.\d+)?\s?(b|k|kb|m|mb|g|gb)$/i.test(x.trim())) ? null : 'use a size with unit, e.g. 8gb');
+    if (t === undefined) return;
+    next = t.trim().replace(/\s+/g, '').toLowerCase();
+  }
+  config.kvHostBudget = next === 'off' ? '' : next;
+  saveConfig();
+}
+
 async function pickLora() {
   const mode = await pick('LoRA', [
     { label: 'pick a folder of adapters', description: 'scan folder for *.gguf / *.safetensors / PEFT dirs', value: 'folder' },
@@ -944,6 +1099,8 @@ async function pickAdvanced() {
   const action = await pick('Advanced', [
     { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
     { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
+    { label: 'KV host parking', description: config.kvHostBudget || 'off (fast)', value: 'kvh' },
+    { label: 'Warmup prefix', description: config.warmup === false ? 'off' : 'on', value: 'warmup' },
     { label: 'LoRA adapters', description: (config.loraAdapters || []).length ? (config.loraAdapters || []).join(', ') : (config.loraDir ? config.loraDir : '(none)'), value: 'lora' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
     { label: 'Model search folders', description: (config.modelFolders || []).join(', ') || defaultModelRoots().join(', '), value: 'folders' },
@@ -954,6 +1111,12 @@ async function pickAdvanced() {
     config.embedHost = !config.embedHost; saveConfig();
   } else if (action === 'vram') {
     await pickVram();
+  } else if (action === 'kvh') {
+    await pickKvHost();
+  } else if (action === 'warmup') {
+    config.warmup = config.warmup !== false;
+    if (config.warmup === false) config.warmupKey = '';
+    saveConfig();
   } else if (action === 'lora') {
     await pickLora();
   } else if (action === 'extra') {
@@ -1132,6 +1295,7 @@ Options:
   --drafter-path P  Drafter checkpoint directory (for dflash2)
   --vision V      Vision tower: auto|on|off|resident|dynamic|PATH (or --no-vision to disable)
   --kv-spec S     KV quantization preset (seal2|seal3|seal4|seal42|tq3|tq4|k8v4|fp8|int8|int4|fp4|bf16)
+  --kv-host B     Host-RAM KV parking budget (off|auto|8gb…) - lets KV exceed VRAM
   --reserve N     Reserve N tokens for the final answer (--thinking-answer-reserve)
   --guard G       Thinking loop guard: on|off|N (default: not passed)
   --api-type T    Copilot wire format: chat-completions|responses|messages
@@ -1171,6 +1335,7 @@ function applyFlags(argv) {
         for (const f of listLoraAdapters(d)) if (!config.loraAdapters.includes(f)) config.loraAdapters.push(f);
       }
     } else if (a === '--kv-spec') config.quant = `kv=${(argv[++i] || '').trim()}`;
+    else if (a === '--kv-host') config.kvHostBudget = (argv[++i] || '').trim();
     else if (a === '--reserve') config.thinkingReserve = Number(argv[++i]) || 0;
     else if (a === '--guard') config.thinkingGuard = String(argv[++i] || '').trim();
     else if (a === '--api-type') config.apiType = (argv[++i] || '').trim() || config.apiType;
@@ -1251,7 +1416,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.5.4'); return;
+    case 'version': console.log('seppi 1.6.0'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
@@ -1297,7 +1462,18 @@ async function main() {
   const ok = await startServer();
   if (!ok) process.exitCode = 1;
   syncCopilotEntry();
-  if (!ok || quiet) return;
+  if (!ok || quiet || DRY_RUN) return;
+  // Wait until the server actually answers (or catch a VRAM refusal and offer
+  // a fitting restart), then park a warm KV prefix before the agent takes the
+  // terminal — so turn 1 restores instead of prefilling.
+  const model = expand(config.modelPath);
+  const exe = findSeppiaExe() || 'seppia';
+  for (let i = 0; i < 3; i++) {
+    const outcome = await watchStartup();
+    if (outcome === 'retry') continue;
+    if (outcome === 'ready') await warmupServer(model, exe);
+    break;
+  }
   await launchAiCli();
 }
 
