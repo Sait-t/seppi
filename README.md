@@ -95,7 +95,7 @@ The CLI mirrors the [seppia-runner VS Code extension](https://github.com/Sait-t/
 
 - **Model** — auto-detected from `~/AI/Models` (or folders you configure); each folder containing a `.gguf` or `model.safetensors` is a model
 - **Drafter** — `mtp`, `dflash2`, `auto`, `none`, `dspark`, `suffix`, `hybrid` (auto-finds `dflash2` weights next to the model)
-- **Context size** — 4K–4M presets or custom, `auto`
+- **Context size** — 4K–4M presets or custom, `auto` (Seppi passes `--ctx auto:CAP` so the server fits context to free VRAM up to your cap — no more "KV cache does not fit" rejections)
 - **Vision** — `auto`, `on`, `off`, or a path to an `mmproj-*.gguf` sidecar (passed as `--vision=…`)
 - **Host** — `127.0.0.1`, `0.0.0.0`, or any LAN/VPN/Tailscale address you add
 - **API key** — generated once in `~/.seppi/api.key` and passed via `--api-key-file` (never visible in the process list)

@@ -36,6 +36,13 @@ const LOG_FILE = path.join(CONFIG_DIR, 'server.log');
 
 const CTX_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304];
 const CTX_LABELS = ['4K', '8K', '16K', '32K', '64K', '128K', '256K', '512K', '1M', '2M', '4M'];
+
+// Context is a preference, not a command: the user picks the size they want
+// and the server fits it to whatever VRAM is actually free at startup.
+// n > 0 emits `auto:n` (fit down, capped at n); 0 emits plain `auto` (fit only).
+function ctxSpec(n) {
+  return n > 0 ? `auto:${n}` : 'auto';
+}
 const DRAFTERS = ['mtp', 'dflash2', 'auto', 'none', 'dspark', 'suffix', 'hybrid'];
 
 const AGENTS = [
@@ -419,8 +426,7 @@ function buildArgs(modelPath) {
     }
   }
   if (config.quant) args.push('--quant', config.quant);
-  const ctx = activeCtx > 0 ? activeCtx : config.contextSize;
-  args.push('--ctx', ctx > 0 ? String(ctx) : 'auto');
+  args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
   // Seppia wants the value glued on for these: `--vision=off`, not `--vision off`.
   const reserve = Number(config.thinkingReserve) || 0;
   if (reserve > 0) args.push(`--thinking-answer-reserve=${reserve}`);
@@ -516,7 +522,7 @@ async function startServer() {
 
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
-  const shownCtx = activeCtx > 0 ? activeCtx : (config.contextSize === 0 ? 'auto' : config.contextSize);
+  const shownCtx = ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize);
   console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${shownCtx} vision=${config.vision || 'auto'} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
@@ -625,8 +631,7 @@ function warmupEngineArgs(modelPath) {
     }
   }
   if (config.quant) args.push('--quant', config.quant);
-  const wctx = activeCtx > 0 ? activeCtx : config.contextSize;
-  args.push('--ctx', wctx > 0 ? String(wctx) : 'auto');
+  args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
   const vision = String(config.vision || '').trim();
   if (vision) args.push(`--vision=${vision}`);
   if (config.embedHost) args.push('--embed-host');
@@ -700,9 +705,11 @@ async function watchStartup() {
   return 'timeout';
 }
 
-// Seppia refused to start: KV for --ctx does not fit VRAM. Offer the largest
-// context that fits (10% headroom, 4K granularity) and restart if asked.
-// Returns true when a restart was initiated.
+// Seppia refused to start: KV for --ctx does not fit VRAM. With the auto:CAP
+// emission this error should no longer occur (the server fits the context to
+// free VRAM itself) — this is the safety net for a fixed ctx (SEPPIA_CTX env,
+// older server). Offer the largest context that fits (10% headroom, 4K
+// granularity) and restart if asked. Returns true when a restart was initiated.
 async function handleVramShortfall(m) {
   const wantTokens = parseInt(m[1], 10);
   const wantMiB = parseFloat(m[2]);
@@ -714,7 +721,7 @@ async function handleVramShortfall(m) {
     return;
   }
   if (!isTTY) {
-    console.log(yellow(`Re-run with --ctx ${fit} (or free GPU memory) to start.`));
+    console.log(yellow(`Re-run with --ctx auto:${fit} (or free GPU memory) to start.`));
     return;
   }
   const restartLabel = `Restart with ${fmtCtx(fit)} context`;
@@ -754,7 +761,7 @@ async function handleGpuCrash() {
   const retryLabel = half > 0 ? `Restart with ${fmtCtx(half)} context` : 'Restart server';
   if (!isTTY) {
     console.log(yellow(half > 0
-      ? `Re-run with --ctx ${half} (or free GPU memory) to start.`
+      ? `Re-run with --ctx auto:${half} (or free GPU memory) to start.`
       : 'Free GPU memory and start again.'));
     return false;
   }
@@ -1364,7 +1371,7 @@ Options:
   --reserve N     Reserve N tokens for the final answer (--thinking-answer-reserve)
   --guard G       Thinking loop guard: on|off|N (default: not passed)
   --api-type T    Copilot wire format: chat-completions|responses|messages
-  --ctx N         Override context tokens (0 = auto)
+  --ctx N|auto|auto:CAP  Context cap: server fits free VRAM, never above the cap
   --model PATH    Override the model path
   --vram-budget S Override VRAM cap (size like 12gb, or auto)
   --lora P[=:SCALE]  Add a LoRA adapter (repeatable; GGUF or Safetensors)
@@ -1404,7 +1411,11 @@ function applyFlags(argv) {
     else if (a === '--reserve') config.thinkingReserve = Number(argv[++i]) || 0;
     else if (a === '--guard') config.thinkingGuard = String(argv[++i] || '').trim();
     else if (a === '--api-type') config.apiType = (argv[++i] || '').trim() || config.apiType;
-    else if (a === '--ctx') config.contextSize = Number(argv[++i]) || 0;
+    else if (a === '--ctx') {
+      // N, auto, or auto:CAP — the cap form stores the cap; all map to contextSize.
+      const v = String(argv[++i] ?? '');
+      config.contextSize = v.startsWith('auto:') ? (Number(v.slice(5)) || 0) : (Number(v) || 0);
+    }
     else if (a === '--model') config.modelPath = argv[++i] || config.modelPath;
     else if (a === '--dry-run' || a === '-n') DRY_RUN = true;
     else out.push(a);
@@ -1541,7 +1552,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.7.1'); return;
+    case 'version': console.log('seppi 1.7.2'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
@@ -1572,7 +1583,7 @@ async function main() {
     const action = await pick('Ready to start Seppia', [
       {
         label: 'Start with current setup',
-        description: `model=${modelName}  drafter=${config.drafter}  ctx=${config.contextSize === 0 ? 'auto' : config.contextSize}  port=${config.port}  host=${config.host || '(default)'}`,
+        description: `model=${modelName}  drafter=${config.drafter}  ctx=${ctxSpec(config.contextSize)}  port=${config.port}  host=${config.host || '(default)'}`,
         value: 'go',
       },
       { label: 'Change settings…', value: 'config' },
