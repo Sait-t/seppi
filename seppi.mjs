@@ -13,6 +13,7 @@
 //   seppi key      manage the API key
 //   seppi logs     tail the server log
 //   seppi --help   show help
+//   seppi -v       print the version
 //
 // Dependencies: none (Node >= 20 only).
 
@@ -24,6 +25,9 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 
 const IS_WIN = process.platform === 'win32';
+// Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
+// at bundle time, so the exe can never drift from package.json.
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.7.3';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -91,6 +95,10 @@ const DEFAULTS = {
   // Host-RAM KV parking budget (--kv-host-budget). '' = off (fast path);
   // 'auto' or a size like '8gb' lets the KV cache exceed VRAM over PCIe.
   kvHostBudget: '',
+  // NVMe KV parking (--kv-disk). Warmup parks the warm prefix on disk, so
+  // this must be on: 'auto' uses the default dir (~/.cache/seppia/kv);
+  // '' = off, which makes warmup's park step fail.
+  kvDisk: 'auto',
   // Park a warm prefix on NVMe after the server is up (seppia warmup).
   warmup: true,
   // LoRA: loraDir is scanned for adapters; loraAdapters lists explicit paths
@@ -437,6 +445,7 @@ function buildArgs(modelPath) {
   if (config.embedHost) args.push('--embed-host');
   if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
   if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
+  if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
   const loraDir = expand(String(config.loraDir || ''));
   if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
   for (const entry of config.loraAdapters || []) {
@@ -523,7 +532,7 @@ async function startServer() {
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
   const shownCtx = ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize);
-  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx=${shownCtx} vision=${config.vision || 'auto'} port=${config.port} host=${config.host || '(default)'}`));
+  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx-max=${shownCtx} vision=${config.vision || 'auto'} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
 
@@ -636,6 +645,7 @@ function warmupEngineArgs(modelPath) {
   if (vision) args.push(`--vision=${vision}`);
   if (config.embedHost) args.push('--embed-host');
   if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
+  if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
   return args;
 }
 
@@ -927,10 +937,10 @@ async function pickCtx() {
   const items = CTX_PRESETS.map((p, i) => ({ label: CTX_LABELS[i], description: fmtCtx(p), value: p }));
   items.push({ label: 'auto', value: 0 });
   items.push({ label: '(custom…)', value: '__custom__' });
-  const v = await pick('Context size', items, { current: config.contextSize });
+  const v = await pick('Context size maximum', items, { current: config.contextSize });
   if (v === undefined) return;
   if (v === '__custom__') {
-    const t = await promptText('Context tokens (number, 0 = auto):', String(config.contextSize),
+    const t = await promptText('Context size maximum in tokens (number, 0 = auto):', String(config.contextSize),
       (x) => /^\d+$/.test(x) ? null : 'enter a positive integer or 0');
     if (t !== undefined && t !== null) { config.contextSize = Number(t); saveConfig(); }
     return;
@@ -1122,6 +1132,25 @@ async function pickKvHost() {
   saveConfig();
 }
 
+async function pickKvDisk() {
+  const current = String(config.kvDisk || '');
+  const items = [
+    { label: 'off', description: "don't pass --kv-disk — warmup's park step will fail", value: '' },
+    { label: 'auto', description: 'default NVMe dir (~/.cache/seppia/kv)', value: 'auto' },
+    { label: 'manual…', description: 'custom dir, off, or auto', value: '__manual__' },
+  ];
+  const v = await pick('KV disk parking', items, { current });
+  if (v === undefined) return;
+  let next = v;
+  if (v === '__manual__') {
+    const t = await promptText('KV disk (auto, off, or a directory):', current);
+    if (t === undefined) return;
+    next = t.trim();
+  }
+  config.kvDisk = next;
+  saveConfig();
+}
+
 async function pickLora() {
   const mode = await pick('LoRA', [
     { label: 'pick a folder of adapters', description: 'scan folder for *.gguf / *.safetensors / PEFT dirs', value: 'folder' },
@@ -1171,6 +1200,7 @@ async function pickAdvanced() {
     { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
     { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
     { label: 'KV host parking', description: config.kvHostBudget || 'off (fast)', value: 'kvh' },
+    { label: 'KV disk parking', description: config.kvDisk || 'off', value: 'kvd' },
     { label: 'Warmup prefix', description: config.warmup === false ? 'off' : 'on', value: 'warmup' },
     { label: 'LoRA adapters', description: (config.loraAdapters || []).length ? (config.loraAdapters || []).join(', ') : (config.loraDir ? config.loraDir : '(none)'), value: 'lora' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
@@ -1184,6 +1214,8 @@ async function pickAdvanced() {
     await pickVram();
   } else if (action === 'kvh') {
     await pickKvHost();
+  } else if (action === 'kvd') {
+    await pickKvDisk();
   } else if (action === 'warmup') {
     config.warmup = config.warmup !== false;
     if (config.warmup === false) config.warmupKey = '';
@@ -1358,6 +1390,7 @@ Commands:
   ai          Launch a coding agent without touching the server
   key         Manage the API key
   logs        Show the last lines of the server log
+  version     Print the version (also: -v, --version)
   help        Show this help
 
 Options:
@@ -1368,10 +1401,11 @@ Options:
   --vision V      Vision tower: auto|on|off|resident|dynamic|PATH (or --no-vision to disable)
   --kv-spec S     KV quantization preset (seal2|seal3|seal4|seal42|tq3|tq4|k8v4|fp8|int8|int4|fp4|bf16)
   --kv-host B     Host-RAM KV parking budget (off|auto|8gb…) - lets KV exceed VRAM
+  --kv-disk S     NVMe KV parking for warm prefixes (off|auto|DIR; default: auto)
   --reserve N     Reserve N tokens for the final answer (--thinking-answer-reserve)
   --guard G       Thinking loop guard: on|off|N (default: not passed)
   --api-type T    Copilot wire format: chat-completions|responses|messages
-  --ctx N|auto|auto:CAP  Context cap: server fits free VRAM, never above the cap
+  --ctx N|auto|auto:CAP  Context size maximum: server fits free VRAM, never above this
   --model PATH    Override the model path
   --vram-budget S Override VRAM cap (size like 12gb, or auto)
   --lora P[=:SCALE]  Add a LoRA adapter (repeatable; GGUF or Safetensors)
@@ -1408,6 +1442,7 @@ function applyFlags(argv) {
       }
     } else if (a === '--kv-spec') config.quant = `kv=${(argv[++i] || '').trim()}`;
     else if (a === '--kv-host') config.kvHostBudget = (argv[++i] || '').trim();
+    else if (a === '--kv-disk') config.kvDisk = (argv[++i] || '').trim();
     else if (a === '--reserve') config.thinkingReserve = Number(argv[++i]) || 0;
     else if (a === '--guard') config.thinkingGuard = String(argv[++i] || '').trim();
     else if (a === '--api-type') config.apiType = (argv[++i] || '').trim() || config.apiType;
@@ -1429,7 +1464,7 @@ async function cmdConfig() {
     const action = await pick('Seppi settings', [
       { label: 'Model', description: config.modelPath ? path.basename(path.dirname(expand(config.modelPath))) : '(not set)', value: 'model' },
       { label: 'Drafter', description: config.drafter, value: 'drafter' },
-      { label: 'Context size', description: config.contextSize === 0 ? 'auto' : fmtCtx(config.contextSize), value: 'ctx' },
+      { label: 'Context size maximum', description: config.contextSize === 0 ? 'auto' : fmtCtx(config.contextSize), value: 'ctx' },
       { label: 'Host', description: config.host || '(server default)', value: 'host' },
       { label: 'Port', description: String(config.port), value: 'port' },
       { label: 'Vision tower', description: String(config.vision || '') || 'auto (server default)', value: 'vision' },
@@ -1543,6 +1578,11 @@ async function main() {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
 
+  if (cmd === '-v' || cmd === '-version' || cmd === '--version' || cmd === '--ver') {
+    console.log('seppi ' + VERSION);
+    return;
+  }
+
   const known = new Set(['start', 'serve', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'help', '--help', '-h', 'version']);
   let sub = known.has(cmd) ? cmd : '';
   const rest = sub ? argv.slice(1) : argv;
@@ -1552,7 +1592,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.7.2'); return;
+    case 'version': console.log('seppi ' + VERSION); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
@@ -1583,7 +1623,7 @@ async function main() {
     const action = await pick('Ready to start Seppia', [
       {
         label: 'Start with current setup',
-        description: `model=${modelName}  drafter=${config.drafter}  ctx=${ctxSpec(config.contextSize)}  port=${config.port}  host=${config.host || '(default)'}`,
+        description: `model=${modelName}  drafter=${config.drafter}  ctx-max=${ctxSpec(config.contextSize)}  port=${config.port}  host=${config.host || '(default)'}`,
         value: 'go',
       },
       { label: 'Change settings…', value: 'config' },

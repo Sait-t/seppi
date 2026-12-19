@@ -14,6 +14,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 function bundleToCjs(sourcePath, outFile) {
   try {
     const esbuild = require('esbuild');
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     esbuild.buildSync({
       entryPoints: [sourcePath],
       outfile: outFile,
@@ -21,6 +22,7 @@ function bundleToCjs(sourcePath, outFile) {
       platform: 'node',
       format: 'cjs',
       target: 'node20',
+      define: { PKG_VERSION: JSON.stringify(pkg.version) },
     });
     return true;
   } catch (e) {
