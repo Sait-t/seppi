@@ -177,7 +177,7 @@ async function pick(title, items, opts = {}) {
   const current = opts.current;
   let filter = '';
   let cursor = 0;
-  let drawableLines = 0;
+  let drawableRows = 0;
 
   const shownItems = () => {
     const base = items.filter((it) => it.value !== 'skip');
@@ -186,8 +186,26 @@ async function pick(title, items, opts = {}) {
     return base.filter((it) => `${it.label} ${it.description || ''}`.toLowerCase().includes(f));
   };
 
+  // A line wider than the terminal wraps over several screen rows. Counting
+  // logical lines instead of screen rows mispositions the cursor-move-up on
+  // the next redraw, so old frames pile up — the "duplicates mess".
+  const screenRows = (s) => {
+    const plain = s.replace(/\x1b\[[0-9;]*m/g, '');
+    let w = 0;
+    for (const ch of plain) {
+      const c = ch.codePointAt(0);
+      const wide = (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0x4dff) ||
+        (c >= 0xa000 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) ||
+        (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) ||
+        (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) ||
+        (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f900 && c <= 0x1f9ff);
+      w += wide ? 2 : 1;
+    }
+    return Math.max(1, Math.ceil(w / (process.stdout.columns || 80)));
+  };
+
   const render = () => {
-    if (drawableLines) process.stdout.write(`\x1b[${drawableLines}F`);
+    if (drawableRows) process.stdout.write(`\x1b[${drawableRows}F`);
     const shown = shownItems();
     cursor = Math.max(0, Math.min(cursor, Math.max(0, shown.length - 1)));
     const lines = [];
@@ -205,9 +223,10 @@ async function pick(title, items, opts = {}) {
       lines.push(`${mark}${label}${desc}${check}`);
     });
     if (opts.footer) lines.push(dim(`  ${opts.footer}`));
-    // \x1b[2K clears each line so a shorter redraw never leaves old text behind.
-    process.stdout.write('\n' + lines.map((l) => '\x1b[2K' + l).join('\n') + '\n');
-    drawableLines = lines.length + 1;
+    // Erase from the block start down (wrapped rows included), then redraw.
+    const rows = lines.reduce((n, l) => n + screenRows(l), 0);
+    process.stdout.write('\x1b[J\n' + lines.join('\n') + '\n');
+    drawableRows = rows + 1;
   };
 
   return new Promise((resolve) => {
@@ -756,16 +775,23 @@ async function warmupServer(modelPath, exe) {
 // cudaErrorIllegalAddress GPU crash and offer a degraded restart.
 // 'retry' means a restart was kicked off — watch again.
 async function watchStartup() {
-  const deadline = Date.now() + 180000;
+  const t0 = Date.now();
+  const deadline = t0 + 180000;
   let pos = 0;
   try { pos = fs.statSync(LOG_FILE).size; } catch { /* not created yet */ }
   let tail = '';
+  let scanned = 0;   // chars of tail already reported as errors
+  let lastErr = '';
+  let lastInfo = '';
+  let beat = t0;
   while (Date.now() < deadline) {
-    if (await probeServer(1000)) return 'ready';
-    let buf;
+    if (await probeServer(1000)) {
+      console.log(green(`Server is ready (${Math.round((Date.now() - t0) / 1000)}s).`));
+      return 'ready';
+    }
     try {
       const size = fs.statSync(LOG_FILE).size;
-      if (size < pos) { pos = 0; tail = ''; } // log truncated/rotated
+      if (size < pos) { pos = 0; tail = ''; scanned = 0; } // log truncated/rotated
       if (size > pos) {
         const fd = fs.openSync(LOG_FILE, 'r');
         try {
@@ -773,18 +799,36 @@ async function watchStartup() {
           fs.readSync(fd, chunk, 0, chunk.length, pos);
           pos = size;
           tail = (tail + chunk.toString('utf8')).slice(-8192);
+          if (scanned > tail.length) scanned = 0;
         } finally { fs.closeSync(fd); }
       }
     } catch { /* log not writable yet */ }
+    // Surface engine errors as they land — never die silently while the
+    // server flails, and keep the last line for the heartbeat.
+    for (const line of tail.slice(scanned).split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      if (/\[error\]/i.test(t)) { if (t !== lastErr) { lastErr = t; console.log(yellow(t)); } }
+      else lastInfo = t;
+    }
+    scanned = tail.length;
     const m = tail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
     if (m) {
       return (await handleVramShortfall(m)) ? 'retry' : 'dismissed';
+    }
+    const vm = tail.match(/VisionMode::(\w+) needs ([\d.]+) MiB peak VRAM, but only ([\d.]+) MiB is available/i);
+    if (vm) {
+      return (await handleVisionVram(vm)) ? 'retry' : 'dismissed';
     }
     if (HOST_PIN_RE.test(tail)) {
       return (await handleHostPin()) ? 'retry' : 'dismissed';
     }
     if (GPU_CRASH_RE.test(tail)) {
       return (await handleGpuCrash()) ? 'retry' : 'dismissed';
+    }
+    if (Date.now() - beat > 15000) {
+      beat = Date.now();
+      console.log(dim(`  … starting (${Math.round((Date.now() - t0) / 1000)}s)${lastInfo ? ' · ' + lastInfo.slice(-110) : ''}`));
     }
     await new Promise((r) => setTimeout(r, 1500));
   }
@@ -872,6 +916,38 @@ async function handleHostPin() {
     return true;
   }
   return false;
+}
+
+// The KV auto-fit can swallow the VRAM headroom VisionMode::dynamic reserves
+// (it needs ~1 GiB peak above the KV cache). The weights-only form the VS
+// Code runner uses makes no such reservation, so offer the forms that fit.
+let visionVramRetried = false;
+
+async function handleVisionVram(m) {
+  console.log(yellow(`Vision mode "${m[1]}" needs ${m[2]} MiB of VRAM headroom; only ${m[3]} MiB was free.`));
+  console.log(yellow('The auto-fitted KV cache usually eats exactly that headroom.'));
+  if (!isTTY) {
+    console.log(yellow('Retry without the mode (--vision-path only), free VRAM, or lower the context cap.'));
+    return false;
+  }
+  if (visionVramRetried) {
+    console.log(yellow('Still not enough VRAM — freeing up and retrying would just loop. Lower the context cap or free VRAM.'));
+    return false;
+  }
+  const choice = await pick('Vision would not fit in VRAM', [
+    { label: 'Retry with vision auto', description: 'server picks what fits', value: 'auto' },
+    { label: 'Retry without a vision mode', description: 'weights only — same as the VS Code runner', value: '' },
+    { label: 'Retry with vision off', description: 'no vision tower this run', value: 'off' },
+    { label: 'Dismiss', value: 'dismiss' },
+  ]);
+  if (choice === undefined || choice === 'dismiss') return false;
+  visionVramRetried = true;
+  config.vision = choice;
+  saveConfig();
+  await stopServer();
+  await new Promise((r) => setTimeout(r, 1500));
+  await startServer();
+  return true;
 }
 
 async function handleGpuCrash() {
@@ -1782,8 +1858,13 @@ async function main() {
   for (let i = 0; i < 3; i++) {
     const outcome = await watchStartup();
     if (outcome === 'retry') continue;
-    if (outcome === 'ready') await warmupServer(model, exe);
-    break;
+    if (outcome === 'ready') { await warmupServer(model, exe); break; }
+    // Never hand a dead server to the agent: say why and stop.
+    if (outcome === 'timeout') {
+      console.log(yellow('Server did not come up within 3 minutes — check `seppi logs`.'));
+    }
+    process.exitCode = 1;
+    return;
   }
   await launchAiCli();
 }
