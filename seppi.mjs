@@ -23,6 +23,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import readline from 'node:readline';
 
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
@@ -89,8 +90,11 @@ const DEFAULTS = {
   // 0 = don't pass --thinking-answer-reserve; '' = don't pass --thinking-loop-guard.
   thinkingReserve: 0,
   thinkingGuard: '',
-  // Vision tower: '' = server default (auto), otherwise on|off|auto|<path>.
+  // Vision: mode ('' = server default, else auto|on|off|resident|dynamic) and
+  // an optional mmproj weights file passed as --vision-path. The two are
+  // separate on purpose: picking a mode must never discard the weights path.
   vision: '',
+  visionPath: '',
   vramBudget: '',
   // Host-RAM KV parking budget (--kv-host-budget). '' = off (fast path);
   // 'auto' or a size like '8gb' lets the KV cache exceed VRAM over PCIe.
@@ -111,6 +115,8 @@ const DEFAULTS = {
   killServerOnExit: true,
 };
 
+const VISION_MODES = new Set(['', 'auto', 'on', 'off', 'resident', 'dynamic']);
+
 let config = { ...DEFAULTS };
 
 function loadConfig() {
@@ -118,6 +124,12 @@ function loadConfig() {
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
     config = { ...DEFAULTS, ...raw };
     if (!config.apiKeyPath) config.apiKeyPath = DEFAULTS.apiKeyPath;
+    // <= 1.7.3 stored the vision mode and the mmproj path in one field, so
+    // picking a mode wiped the path (and vice versa). Split them apart.
+    if (config.vision && !VISION_MODES.has(config.vision)) {
+      config.visionPath = config.visionPath || config.vision;
+      config.vision = '';
+    }
   } catch { /* first run: use defaults */ }
 }
 
@@ -146,6 +158,13 @@ const green = (s) => color('32', s);
 const yellow = (s) => color('33', s);
 
 function clearLine() { if (isTTY) process.stdout.write('\r\x1b[2K'); }
+
+// readline assembles multi-byte escape sequences (Windows can split arrow-key
+// sequences across data events) and delivers one whole key at a time.
+let keypressWired = false;
+function ensureKeypress() {
+  if (!keypressWired) { readline.emitKeypressEvents(process.stdin); keypressWired = true; }
+}
 
 // Generic list picker: arrows move, typing filters, Tab/Enter = accept,
 // Esc clears the filter, Ctrl-C cancels (returns undefined).
@@ -186,16 +205,18 @@ async function pick(title, items, opts = {}) {
       lines.push(`${mark}${label}${desc}${check}`);
     });
     if (opts.footer) lines.push(dim(`  ${opts.footer}`));
-    process.stdout.write('\n' + lines.join('\n') + '\n');
+    // \x1b[2K clears each line so a shorter redraw never leaves old text behind.
+    process.stdout.write('\n' + lines.map((l) => '\x1b[2K' + l).join('\n') + '\n');
     drawableLines = lines.length + 1;
   };
 
   return new Promise((resolve) => {
+    ensureKeypress();
     process.stdin.setRawMode(true);
     process.stdin.resume();
     const done = (v) => {
       process.stdin.setRawMode(false);
-      process.stdin.removeListener('data', onKey);
+      process.stdin.removeListener('keypress', onKey);
       process.stdin.pause();
       process.stdout.write('\n');
       resolve(v);
@@ -211,36 +232,37 @@ async function pick(title, items, opts = {}) {
       }
       return from;
     };
-    const onKey = (buf) => {
-      const s = buf.toString('utf8');
-      if (s === '\x03') { done(opts.cancelValue); return; }
-      if (s === '\x1b[A' || s === '\x1bOA') { cursor = nextEnabled(cursor, -1); render(); return; }
-      if (s === '\x1b[B' || s === '\x1bOB') { cursor = nextEnabled(cursor, 1); render(); return; }
-      if (s === '\r' || s === '\n' || s === '\t') {
+    const onKey = (str, key) => {
+      if (!key) return;
+      if (key.ctrl && key.name === 'c') { done(opts.cancelValue); return; }
+      if (key.name === 'up') { cursor = nextEnabled(cursor, -1); render(); return; }
+      if (key.name === 'down') { cursor = nextEnabled(cursor, 1); render(); return; }
+      if (key.name === 'return' || key.name === 'enter' || key.name === 'tab') {
         const shown = shownItems();
         const item = shown[cursor];
         if (item && item.enabled !== false) done(item.value);
         return;
       }
-      if (s === '\x1b') { filter = ''; cursor = 0; render(); return; }
-      if (s === '\x7f' || s === '\b') { filter = filter.slice(0, -1); cursor = 0; render(); return; }
-      if (s >= ' ' && s <= '~') { filter += s; cursor = 0; render(); return; }
+      if (key.name === 'escape') { filter = ''; cursor = 0; render(); return; }
+      if (key.name === 'backspace') { filter = filter.slice(0, -1); cursor = 0; render(); return; }
+      if (str && str.length === 1 && str >= ' ') { filter += str; cursor = 0; render(); }
     };
     render();
-    process.stdin.on('data', onKey);
+    process.stdin.on('keypress', onKey);
   });
 }
 
 async function promptText(title, initial = '', validate) {
   if (!isTTY) return process.env.SEPPY_TEXT ?? initial;
   let value = initial;
+  ensureKeypress();
   process.stdin.setRawMode(true);
   process.stdin.resume();
   process.stdout.write(cyan(title) + dim(' (Enter to accept, Esc to cancel)') + ' ' + value);
   return new Promise((resolve) => {
     const done = (v) => {
       process.stdin.setRawMode(false);
-      process.stdin.removeListener('data', onKey);
+      process.stdin.removeListener('keypress', onKey);
       process.stdin.pause();
       process.stdout.write('\n');
       resolve(v);
@@ -250,19 +272,19 @@ async function promptText(title, initial = '', validate) {
       const err = validate ? validate(value) : null;
       if (err) process.stdout.write(dim(`  ${err}`));
     };
-    const onKey = (buf) => {
-      const s = buf.toString('utf8');
-      if (s === '\x03') { done(undefined); return; }
-      if (s === '\r' || s === '\n') {
+    const onKey = (str, key) => {
+      if (!key) return;
+      if (key.ctrl && key.name === 'c') { done(undefined); return; }
+      if (key.name === 'return' || key.name === 'enter') {
         const err = validate ? validate(value) : null;
         if (!err) done(value.trim());
         return;
       }
-      if (s === '\x1b') { done(undefined); return; }
-      if (s === '\x7f' || s === '\b') { value = value.slice(0, -1); redraw(); return; }
-      if (s >= ' ' && s <= '~') { value += s; redraw(); return; }
+      if (key.name === 'escape') { done(undefined); return; }
+      if (key.name === 'backspace') { value = value.slice(0, -1); redraw(); return; }
+      if (str && str.length === 1 && str >= ' ') { value += str; redraw(); }
     };
-    process.stdin.on('data', onKey);
+    process.stdin.on('keypress', onKey);
     redraw();
   });
 }
@@ -440,8 +462,11 @@ function buildArgs(modelPath) {
   if (reserve > 0) args.push(`--thinking-answer-reserve=${reserve}`);
   const guard = String(config.thinkingGuard || '').trim();
   if (guard) args.push(`--thinking-loop-guard=${guard}`);
-  const vision = String(config.vision || '').trim();
-  if (vision) args.push(`--vision=${vision}`);
+  const visionMode = String(config.vision || '').trim();
+  if (visionMode) args.push(`--vision=${visionMode}`);
+  const visionPath = expand(String(config.visionPath || '').trim());
+  // The engine rejects --vision-path together with --vision=off.
+  if (visionPath && visionMode !== 'off') args.push(`--vision-path=${visionPath}`);
   if (config.embedHost) args.push('--embed-host');
   if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
   if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
@@ -503,6 +528,30 @@ function resolveApiKey(modelPath) {
   }
 }
 
+// All seppia.exe PIDs (the server binary). Used to spot strays: a hung or
+// forgotten instance keeps gigabytes of host RAM pinned, and the next server
+// then fails at open_engine with a host-pin-budget error.
+function seppiaPids() {
+  if (IS_WIN) {
+    const r = spawnSync('tasklist', ['/FI', 'IMAGENAME eq seppia.exe', '/FO', 'CSV', '/NH'], { encoding: 'utf8' });
+    return (r.stdout || '').split(/\r?\n/)
+      .map((l) => l.split('","')[1])
+      .filter((p) => p && /^\d+$/.test(p))
+      .map(Number);
+  }
+  const r = spawnSync('pgrep', ['-x', 'seppia'], { encoding: 'utf8' });
+  return (r.stdout || '').split(/\r?\n/).filter(Boolean).map(Number);
+}
+
+function killSeppiaProcesses(pids) {
+  for (const pid of pids || []) {
+    try {
+      if (IS_WIN) spawnSync('taskkill', ['/PID', String(pid), '/F'], { encoding: 'utf8' });
+      else process.kill(pid, 'SIGTERM');
+    } catch { /* already gone */ }
+  }
+}
+
 async function startServer() {
   if (!DRY_RUN && await probeServer()) {
     console.log(yellow('A server is already answering on port ' + config.port + ' — adopting it.'));
@@ -524,6 +573,26 @@ async function startServer() {
     console.error('Could not find the `seppia` executable. Install seppia or set SEPPPI_EXE.');
     return false;
   }
+  // A previous seppia can outlive its port (hung/crashed) while keeping its
+  // host-RAM expert tier pinned — the new server then dies at open_engine.
+  // Offer to clear strays before starting instead of failing mysteriously.
+  const strays = seppiaPids();
+  if (strays.length) {
+    if (isTTY) {
+      const act = await pick('A seppia process is already running', [
+        { label: 'Stop it and start fresh', description: `PID ${strays.join(', ')} — holding model RAM`, value: 'kill' },
+        { label: 'Start anyway', description: 'the old process may be idle; risk: not enough free RAM', value: 'go' },
+        { label: 'Cancel', value: 'cancel' },
+      ], { current: 'kill' });
+      if (act === undefined || act === 'cancel') return false;
+      if (act === 'kill') {
+        killSeppiaProcesses(strays);
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    } else {
+      console.log(yellow(`warning: seppia already running (PID ${strays.join(', ')}) — a second instance may fail on host RAM`));
+    }
+  }
   if (config.drafter === 'dflash2' && !findDrafterPath(modelPath)) {
     console.log(yellow('warning: dflash2 selected but no drafter weights found next to the model'));
   }
@@ -532,7 +601,8 @@ async function startServer() {
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
   const shownCtx = ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize);
-  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx-max=${shownCtx} vision=${config.vision || 'auto'} port=${config.port} host=${config.host || '(default)'}`));
+  const visionShown = [config.vision || 'auto', config.visionPath ? path.basename(config.visionPath) : null].filter(Boolean).join(' + ');
+  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx-max=${shownCtx} vision=${visionShown} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
 
@@ -641,8 +711,11 @@ function warmupEngineArgs(modelPath) {
   }
   if (config.quant) args.push('--quant', config.quant);
   args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
-  const vision = String(config.vision || '').trim();
-  if (vision) args.push(`--vision=${vision}`);
+  const visionMode = String(config.vision || '').trim();
+  if (visionMode) args.push(`--vision=${visionMode}`);
+  const visionPath = expand(String(config.visionPath || '').trim());
+  // The engine rejects --vision-path together with --vision=off.
+  if (visionPath && visionMode !== 'off') args.push(`--vision-path=${visionPath}`);
   if (config.embedHost) args.push('--embed-host');
   if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
   if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
@@ -707,6 +780,9 @@ async function watchStartup() {
     if (m) {
       return (await handleVramShortfall(m)) ? 'retry' : 'dismissed';
     }
+    if (HOST_PIN_RE.test(tail)) {
+      return (await handleHostPin()) ? 'retry' : 'dismissed';
+    }
     if (GPU_CRASH_RE.test(tail)) {
       return (await handleGpuCrash()) ? 'retry' : 'dismissed';
     }
@@ -762,6 +838,41 @@ async function handleVramShortfall(m) {
 // the context so the KV cache leaves headroom. Same shape as the VRAM-
 // shortfall recovery: this-process override, saved preference untouched.
 const GPU_CRASH_RE = /cudaErrorIllegalAddress|illegal memory access/i;
+
+// open_engine refused: the model's spilled experts need more pinned host RAM
+// than the safe budget allows — almost always a stray seppia process still
+// holding its RAM (see seppiaPids). Offered once; after a failed retry only
+// the kill path remains, so this can't loop forever.
+const HOST_PIN_RE = /exceeding remaining safe host pin budget|SEPPIA_HOST_PIN_LIMIT_MB/;
+let hostPinRetried = false;
+
+async function handleHostPin() {
+  console.log(yellow("Server could not start: not enough free host RAM for the model's spilled experts."));
+  console.log(yellow('Usual cause: another seppia process is still holding its RAM (hung or started elsewhere).'));
+  if (!isTTY) {
+    console.log(yellow('Free host RAM (or stop other seppia instances) and start again.'));
+    return false;
+  }
+  const items = [{ label: 'Stop other seppia processes and retry', value: 'kill' }];
+  if (!hostPinRetried) items.push({ label: 'Retry as-is', value: 'retry' });
+  items.push({ label: 'Dismiss', value: 'dismiss' });
+  const choice = await pick('Host RAM too full', items);
+  if (choice === 'kill') {
+    hostPinRetried = true;
+    killSeppiaProcesses(seppiaPids());
+    await new Promise((r) => setTimeout(r, 1500));
+    await stopServer(); // also frees the port if a zombie still holds it
+    await new Promise((r) => setTimeout(r, 500));
+    await startServer();
+    return true;
+  }
+  if (choice === 'retry') {
+    hostPinRetried = true;
+    await startServer();
+    return true;
+  }
+  return false;
+}
 
 async function handleGpuCrash() {
   console.log(yellow('GPU crash detected (cudaErrorIllegalAddress) — the server hit an illegal memory access.'));
@@ -1060,25 +1171,33 @@ async function pickApiType() {
 }
 
 async function pickVision() {
-  const current = String(config.vision || '');
-  const items = [
+  const mode = await pick('Vision mode', [
     { label: 'auto', description: 'server decides (seppia default)', value: 'auto' },
     { label: 'dynamic', description: 'load the tower on demand, unload when idle', value: 'dynamic' },
     { label: 'resident', description: 'keep the tower loaded in memory', value: 'resident' },
     { label: 'on', description: 'always load the vision tower', value: 'on' },
     { label: 'off', description: 'never load it — saves VRAM/RAM', value: 'off' },
-    { label: 'custom mmproj path…', description: 'mmproj-*.gguf or safetensors dir', value: '__custom__' },
-  ];
-  const v = await pick('Vision tower', items, { current: current || undefined });
-  if (v === undefined) return;
-  let next = v;
-  if (v === '__custom__') {
-    const t = await promptText('mmproj path (empty = omit --vision):', current,
+    { label: 'default (no flag)', description: "don't pass --vision at all", value: '' },
+  ], { current: String(config.vision || '') });
+  if (mode === undefined) return;
+  config.vision = mode;
+  saveConfig();
+  // Weights are a separate setting: picking a mode above must never wipe them.
+  const cur = String(config.visionPath || '');
+  const act = await pick('Vision weights (mmproj)', [
+    { label: cur ? path.basename(cur) : '(none set)', description: cur || 'server looks for mmproj next to the model', value: 'keep' },
+    { label: 'Set path…', description: 'mmproj-*.gguf or safetensors dir (--vision-path)', value: 'set' },
+    { label: 'Clear', description: "don't pass --vision-path", value: 'clear' },
+  ], { current: null });
+  if (act === undefined) return;
+  if (act === 'set') {
+    const t = await promptText('mmproj path (empty = omit --vision-path):', cur,
       (x) => (!x || fs.existsSync(expand(x))) ? null : 'path not found');
     if (t === undefined) return;
-    next = t ? expand(t) : '';
+    config.visionPath = t ? expand(t) : '';
+  } else if (act === 'clear') {
+    config.visionPath = '';
   }
-  config.vision = next;
   saveConfig();
 }
 
@@ -1398,7 +1517,8 @@ Options:
   --host ADDR     Override the bind address for this run
   --drafter D     Override the drafter (mtp|dflash2|auto|none|dspark|suffix|hybrid)
   --drafter-path P  Drafter checkpoint directory (for dflash2)
-  --vision V      Vision tower: auto|on|off|resident|dynamic|PATH (or --no-vision to disable)
+  --vision V      Vision mode: auto|on|off|resident|dynamic (a PATH also works)
+  --vision-path P Explicit mmproj weights file — survives mode changes
   --kv-spec S     KV quantization preset (seal2|seal3|seal4|seal42|tq3|tq4|k8v4|fp8|int8|int4|fp4|bf16)
   --kv-host B     Host-RAM KV parking budget (off|auto|8gb…) - lets KV exceed VRAM
   --kv-disk S     NVMe KV parking for warm prefixes (off|auto|DIR; default: auto)
@@ -1415,6 +1535,12 @@ Options:
   --dry-run       Print the exact seppia command and exit without starting`);
 }
 
+// --vision accepts a mode or (for compatibility) a bare mmproj path.
+function setVisionValue(v) {
+  if (VISION_MODES.has(v)) config.vision = v;
+  else if (v) config.visionPath = expand(v);
+}
+
 function applyFlags(argv) {
   const out = [];
   for (let i = 0; i < argv.length; i++) {
@@ -1423,8 +1549,12 @@ function applyFlags(argv) {
     else if (a === '--host') config.host = argv[++i] ?? '';
     else if (a === '--drafter') config.drafter = argv[++i] || config.drafter;
     else if (a === '--drafter-path') config.drafterPath = expand(argv[++i] || config.drafterPath);
-    else if (a === '--vision') config.vision = argv[++i] || config.vision;
-    else if (a.startsWith('--vision=')) config.vision = a.slice('--vision='.length);
+    else if (a === '--vision') setVisionValue(argv[++i] || config.vision);
+    else if (a.startsWith('--vision=')) setVisionValue(a.slice('--vision='.length));
+    else if (a === '--vision-path' || a.startsWith('--vision-path=')) {
+      const v = a.startsWith('--vision-path=') ? a.slice('--vision-path='.length) : (argv[++i] || '');
+      if (v) config.visionPath = expand(v);
+    }
     else if (a === '--no-vision') config.vision = 'off';
     else if (a === '--vram-budget') config.vramBudget = (argv[++i] || '').trim();
     else if (a.startsWith('--vram-budget=')) config.vramBudget = a.slice('--vram-budget='.length).trim();
@@ -1467,7 +1597,11 @@ async function cmdConfig() {
       { label: 'Context size maximum', description: config.contextSize === 0 ? 'auto' : fmtCtx(config.contextSize), value: 'ctx' },
       { label: 'Host', description: config.host || '(server default)', value: 'host' },
       { label: 'Port', description: String(config.port), value: 'port' },
-      { label: 'Vision tower', description: String(config.vision || '') || 'auto (server default)', value: 'vision' },
+      {
+        label: 'Vision',
+        description: `${config.vision || 'auto (server default)'} · ${config.visionPath ? path.basename(config.visionPath) : 'no weights file'}`,
+        value: 'vision',
+      },
       { label: 'KV cache', description: config.quant || '(profile default)', value: 'kv' },
       {
         label: 'Answer reserve',
