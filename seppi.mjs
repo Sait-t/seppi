@@ -664,7 +664,8 @@ async function warmupServer(modelPath, exe) {
 }
 
 // Watch the server log after launch: succeed silently once /health answers,
-// or catch the KV-cache VRAM refusal and offer a context that fits.
+// catch the KV-cache VRAM refusal and offer a context that fits, or catch a
+// cudaErrorIllegalAddress GPU crash and offer a degraded restart.
 // 'retry' means a restart was kicked off — watch again.
 async function watchStartup() {
   const deadline = Date.now() + 180000;
@@ -690,6 +691,9 @@ async function watchStartup() {
     const m = tail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
     if (m) {
       return (await handleVramShortfall(m)) ? 'retry' : 'dismissed';
+    }
+    if (GPU_CRASH_RE.test(tail)) {
+      return (await handleGpuCrash()) ? 'retry' : 'dismissed';
     }
     await new Promise((r) => setTimeout(r, 1500));
   }
@@ -729,6 +733,51 @@ async function handleVramShortfall(m) {
     return;
   }
   activeCtx = target; // this process only — the saved preference stays untouched
+  await stopServer();
+  await new Promise((r) => setTimeout(r, 1500));
+  await startServer();
+  return true;
+}
+
+// seppia died with cudaErrorIllegalAddress — an illegal GPU memory access,
+// usually VRAM overcommit during generation (no --vram-budget cap, KV cache
+// squeezed the compute buffers). The server is gone; offer a restart at half
+// the context so the KV cache leaves headroom. Same shape as the VRAM-
+// shortfall recovery: this-process override, saved preference untouched.
+const GPU_CRASH_RE = /cudaErrorIllegalAddress|illegal memory access/i;
+
+async function handleGpuCrash() {
+  console.log(yellow('GPU crash detected (cudaErrorIllegalAddress) — the server hit an illegal memory access.'));
+  console.log(yellow('Usual cause: VRAM overcommit. A smaller context frees KV-cache headroom.'));
+  const cur = activeCtx > 0 ? activeCtx : config.contextSize;
+  const half = cur > 4096 ? Math.max(4096, Math.floor(cur / 2 / 4096) * 4096) : 0;
+  const retryLabel = half > 0 ? `Restart with ${fmtCtx(half)} context` : 'Restart server';
+  if (!isTTY) {
+    console.log(yellow(half > 0
+      ? `Re-run with --ctx ${half} (or free GPU memory) to start.`
+      : 'Free GPU memory and start again.'));
+    return false;
+  }
+  const items = half > 0
+    ? [
+      { label: retryLabel, value: 'restart' },
+      { label: 'Choose size…', value: 'choose' },
+      { label: 'Dismiss', value: 'dismiss' },
+    ]
+    : [
+      { label: retryLabel, value: 'restart' },
+      { label: 'Dismiss', value: 'dismiss' },
+    ];
+  const choice = await pick('Seppia crashed (GPU)', items);
+  let target = half;
+  if (choice === 'choose') {
+    const p = await pick('Context size', CTX_PRESETS.map((n, i) => ({ label: CTX_LABELS[i], value: n })), { current: half || undefined });
+    if (p === undefined) return false;
+    target = p;
+  } else if (choice !== 'restart') {
+    return false;
+  }
+  if (target > 0) activeCtx = target; // this process only — saved preference untouched
   await stopServer();
   await new Promise((r) => setTimeout(r, 1500));
   await startServer();
@@ -1447,6 +1496,7 @@ async function cmdServe() {
 function followLog() {
   let pos = 0;
   try { pos = fs.statSync(LOG_FILE).size; } catch { /* not created yet */ }
+  let crashHandled = false;
   const stop = () => {
     clearInterval(timer);
     console.log(dim('\nStopped following — the server keeps running. `seppi stop` shuts it down.'));
@@ -1463,7 +1513,15 @@ function followLog() {
         const buf = Buffer.alloc(size - pos);
         fs.readSync(fd, buf, 0, buf.length, pos);
         pos = size;
-        process.stdout.write(buf.toString('utf8'));
+        const text = buf.toString('utf8');
+        process.stdout.write(text);
+        // A mid-generation cudaErrorIllegalAddress kills the server while we
+        // watch: offer the degraded restart right here instead of leaving a
+        // dead port behind.
+        if (!crashHandled && GPU_CRASH_RE.test(text)) {
+          crashHandled = true;
+          void handleGpuCrash();
+        }
       } finally { fs.closeSync(fd); }
     } catch { /* log not ready yet */ }
   }, 1000);
@@ -1483,7 +1541,7 @@ async function main() {
 
   switch (sub) {
     case 'help': case '--help': case '-h': showHelp(); return;
-    case 'version': console.log('seppi 1.7.0'); return;
+    case 'version': console.log('seppi 1.7.1'); return;
     case 'status': return cmdStatus();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;

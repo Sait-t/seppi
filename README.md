@@ -106,7 +106,7 @@ Under **Advanced**:
 - **KV host parking** (`--kv-host-budget`) — off by default (fast path); `auto` or a size like `8gb` lets the KV cache exceed VRAM over PCIe for very long contexts
 - **Warmup prefix** — after the server is up, Seppi runs `seppia warmup` once per config change so turn 1 of every agent session restores a parked KV prefix instead of re-prefilling it
 
-If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically. The smaller context applies to that run only — your saved preference is never overwritten.
+If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically. If the server dies mid-generation with `cudaErrorIllegalAddress` (illegal GPU memory access — usually VRAM overcommit), Seppi detects it in the log and offers a restart at half the context, which leaves KV-cache headroom. Either way the smaller context applies to that run only — your saved preference is never overwritten.
 
 Settings live in `~/.seppi/config.json`. The log of the spawned server is `~/.seppi/server.log`.
 
