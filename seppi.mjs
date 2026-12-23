@@ -28,7 +28,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.7.3';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.7.6';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -103,6 +103,10 @@ const DEFAULTS = {
   // this must be on: 'auto' uses the default dir (~/.cache/seppia/kv);
   // '' = off, which makes warmup's park step fail.
   kvDisk: 'auto',
+  // Tokens per prefill chunk (--prefill-chunk). A single image must fit in one
+  // chunk; the server default (2048) is below the --image-max-tokens gate
+  // (4096), so bigger screenshots die in plan::validate. 0 = omit (server default).
+  prefillChunk: 4096,
   // Park a warm prefix on NVMe after the server is up (seppia warmup).
   warmup: true,
   // LoRA: loraDir is scanned for adapters; loraAdapters lists explicit paths
@@ -476,6 +480,8 @@ function buildArgs(modelPath) {
   }
   if (config.quant) args.push('--quant', config.quant);
   args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
+  const prefillChunk = Number(config.prefillChunk) || 0;
+  if (prefillChunk > 0) args.push('--prefill-chunk', String(prefillChunk));
   // Seppia wants the value glued on for these: `--vision=off`, not `--vision off`.
   const reserve = Number(config.thinkingReserve) || 0;
   if (reserve > 0) args.push(`--thinking-answer-reserve=${reserve}`);
@@ -749,6 +755,8 @@ function warmupEngineArgs(modelPath) {
   }
   if (config.quant) args.push('--quant', config.quant);
   args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
+  const prefillChunk = Number(config.prefillChunk) || 0;
+  if (prefillChunk > 0) args.push('--prefill-chunk', String(prefillChunk));
   const visionMode = String(config.vision || '').trim();
   if (visionMode) args.push(`--vision=${visionMode}`);
   const visionPath = expand(String(config.visionPath || '').trim());
@@ -1415,12 +1423,20 @@ async function pickPort() {
   if (t) { config.port = Number(t); saveConfig(); }
 }
 
+async function pickPrefillChunk() {
+  const cur = Number(config.prefillChunk) || 0;
+  const t = await promptText('Prefill chunk tokens (0 = server default 2048):', String(cur),
+    (x) => /^\d+$/.test(x) ? null : 'must be a whole number');
+  if (t !== undefined) { config.prefillChunk = Number(t); saveConfig(); }
+}
+
 async function pickAdvanced() {
   const action = await pick('Advanced', [
     { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
     { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
     { label: 'KV host parking', description: config.kvHostBudget || 'off (fast)', value: 'kvh' },
     { label: 'KV disk parking', description: config.kvDisk || 'off', value: 'kvd' },
+    { label: 'Prefill chunk', description: (Number(config.prefillChunk) > 0) ? `${config.prefillChunk} tokens` : 'server default', value: 'prefill' },
     { label: 'Warmup prefix', description: config.warmup === false ? 'off' : 'on', value: 'warmup' },
     { label: 'LoRA adapters', description: (config.loraAdapters || []).length ? (config.loraAdapters || []).join(', ') : (config.loraDir ? config.loraDir : '(none)'), value: 'lora' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
@@ -1436,6 +1452,8 @@ async function pickAdvanced() {
     await pickKvHost();
   } else if (action === 'kvd') {
     await pickKvDisk();
+  } else if (action === 'prefill') {
+    await pickPrefillChunk();
   } else if (action === 'warmup') {
     config.warmup = config.warmup !== false;
     if (config.warmup === false) config.warmupKey = '';
