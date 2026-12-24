@@ -1715,6 +1715,18 @@ async function generateModelsPreset() {
   if (String(config.pleIo || '').trim()) lines.push(`ple-io = ${String(config.pleIo).trim()}`);
   if (String(config.pleCache || '').trim()) lines.push(`ple-cache = ${String(config.pleCache).trim()}`);
   if (String(config.moeHostBudget || '').trim()) lines.push(`moe-host-budget = ${String(config.moeHostBudget).trim()}`);
+  // Engine keys the preset loader honours but the old writer dropped — without
+  // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
+  const kvDiskP = String(config.kvDisk || '').trim();
+  if (kvDiskP) lines.push(`kv-disk = ${kvDiskP}`);
+  const spillP = String(config.spillMode || '').trim();
+  if (spillP) lines.push(`spill-mode = ${spillP}`);
+  const draftP = Number(config.draftTokens) || 0;
+  if (draftP > 0) lines.push(`draft-tokens = ${draftP}`);
+  const minConfP = String(config.minConfidence || '').trim();
+  if (minConfP) lines.push(`min-confidence = ${minConfP}`);
+  const chunkP = Number(config.prefillChunk) || 0;
+  if (chunkP > 0) lines.push(`prefill-chunk = ${chunkP}`);
   const visionMode = String(config.vision || '').trim();
   if (visionMode) lines.push(`vision = ${visionMode}`);
   const visionPath = expand(String(config.visionPath || '').trim());
