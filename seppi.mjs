@@ -384,10 +384,25 @@ function defaultModelRoots() {
   return [path.join(home, 'AI', 'Models'), path.join(home, 'AI')];
 }
 
+// Weights living directly in a folder: first non-shard .gguf, or model.safetensors.
+function scanModelFiles(dir) {
+  let gguf = null;
+  let safetensors = false;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes:true }); } catch { return { gguf, safetensors }; }
+  for (const s of entries) {
+    if (!s.isFile()) continue;
+    if (/\.gguf$/i.test(s.name) && !/^mmproj/i.test(s.name) && !/-0000[2-9]-of-/.test(s.name)) gguf = s.name;
+    if (/^model\.safetensors$/i.test(s.name)) safetensors = true;
+  }
+  return { gguf, safetensors };
+}
+
 function listModels() {
   const roots = config.modelFolders && config.modelFolders.length
     ? config.modelFolders
     : defaultModelRoots();
+  const rootPaths = roots.map((r) => path.resolve(expand(r)).toLowerCase());
   const models = [];
   const seen = new Set();
   for (const root of roots) {
@@ -397,23 +412,36 @@ function listModels() {
     for (const e of entries) {
       if (!e.isDirectory() || e.name.startsWith('.') || seen.has(path.join(root, e.name).toLowerCase())) continue;
       const dir = path.join(root, e.name);
-      let sub;
-      try { sub = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-      let gguf = null;
-      let safetensors = false;
-      for (const s of sub) {
-        if (!s.isFile()) continue;
-        if (/\.gguf$/i.test(s.name) && !/-0000[2-9]-of-/.test(s.name)) gguf = s.name;
-        if (/^model\.safetensors$/i.test(s.name)) safetensors = true;
+      // A folder that is itself one of the scan roots holds models, it isn't
+      // one — its entries get picked up when that root is scanned.
+      if (rootPaths.includes(path.resolve(dir).toLowerCase())) continue;
+      let found = scanModelFiles(dir);
+      let fileDir = dir;
+      if (!found.gguf && !found.safetensors) {
+        // HF layout: weights may sit one level down (Models\<name>\<QUANT>\*.gguf).
+        // Only a folder with exactly ONE weight-bearing subfolder is such a repo;
+        // more means it's a container of models, none means nothing servable.
+        let subs = [];
+        try {
+          subs = fs.readdirSync(dir, { withFileTypes: true })
+            .filter((s) => s.isDirectory() && !s.name.startsWith('.') && !/dflash/i.test(s.name))
+            .map((s) => path.join(dir, s.name));
+        } catch { /* unreadable */ }
+        const hits = [];
+        for (const sub of subs) {
+          const f = scanModelFiles(sub);
+          if (f.gguf || f.safetensors) hits.push({ sub, f });
+        }
+        if (hits.length === 1) { found = hits[0].f; fileDir = hits[0].sub; }
       }
-      if (gguf) {
+      if (found.gguf) {
         seen.add(dir.toLowerCase());
-        models.push({ label: e.name, path: path.join(dir, gguf), root: dir });
-      } else if (safetensors && !/dflash/i.test(e.name)) {
+        models.push({ label: e.name, path: path.join(fileDir, found.gguf), root: dir });
+      } else if (found.safetensors && !/dflash/i.test(e.name)) {
         // Drafters (e.g. Qwen4-35B-A3B-Dflash2) are weights for --drafter-path,
         // not servable models — keep them out of the model lists.
         seen.add(dir.toLowerCase());
-        models.push({ label: e.name, path: dir, root: dir });
+        models.push({ label: e.name, path: fileDir, root: dir });
       }
     }
   }
