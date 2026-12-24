@@ -1099,6 +1099,12 @@ async function watchStartup() {
   let lastInfo = '';
   let beat = t0;
   const hintsSeen = new Set(); // one-shot banner diagnostics
+  // A failure pattern in the log does NOT mean the server is down: the engine
+  // recovers from some of these on its own (e.g. retries a vision mode) and
+  // still comes up healthy. Record the first match and only act on it if the
+  // process actually dies or the deadline passes — a server that becomes ready
+  // wins over any logged warning.
+  let pending = null; // { kind: 'kv'|'vision'|'hostpin'|'gpu', m }
   while (Date.now() < deadline) {
     if (await probeServer(1000)) {
       console.log(green(`Server is ready (${Math.round((Date.now() - t0) / 1000)}s).`));
@@ -1144,19 +1150,19 @@ async function watchStartup() {
         console.log(dim(`note: ${t.slice(0, 160)}`));
       }
     }
-    const m = tail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
-    if (m) {
-      return (await handleVramShortfall(m)) ? 'retry' : 'dismissed';
+    // Record failure patterns (first match wins) without acting on them yet —
+    // the server may still recover and answer /health on its own.
+    if (!pending) {
+      const m = tail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
+      const vm = m ? null : tail.match(/VisionMode::(\w+) needs ([\d.]+) MiB peak VRAM, but only ([\d.]+) MiB is available/i);
+      if (m) pending = { kind: 'kv', m };
+      else if (vm) pending = { kind: 'vision', m: vm };
+      else if (HOST_PIN_RE.test(tail)) pending = { kind: 'hostpin' };
+      else if (GPU_CRASH_RE.test(tail)) pending = { kind: 'gpu' };
     }
-    const vm = tail.match(/VisionMode::(\w+) needs ([\d.]+) MiB peak VRAM, but only ([\d.]+) MiB is available/i);
-    if (vm) {
-      return (await handleVisionVram(vm)) ? 'retry' : 'dismissed';
-    }
-    if (HOST_PIN_RE.test(tail)) {
-      return (await handleHostPin()) ? 'retry' : 'dismissed';
-    }
-    if (GPU_CRASH_RE.test(tail)) {
-      return (await handleGpuCrash()) ? 'retry' : 'dismissed';
+    if (pending && seppiaPids().length === 0) {
+      // The process is gone — it can't recover; offer the recovery now.
+      return (await handlePendingError(pending)) ? 'retry' : 'dismissed';
     }
     if (Date.now() - beat > 15000) {
       beat = Date.now();
@@ -1164,7 +1170,19 @@ async function watchStartup() {
     }
     await new Promise((r) => setTimeout(r, 1500));
   }
+  // Deadline passed: if a failure pattern was logged and the server never
+  // answered, the recovery menu is the useful next step.
+  if (pending) return (await handlePendingError(pending)) ? 'retry' : 'dismissed';
   return 'timeout';
+}
+
+// Run the recovery handler for a logged failure pattern.
+async function handlePendingError(p) {
+  if (p.kind === 'kv') return handleVramShortfall(p.m);
+  if (p.kind === 'vision') return handleVisionVram(p.m);
+  if (p.kind === 'hostpin') return handleHostPin();
+  if (p.kind === 'gpu') return handleGpuCrash();
+  return false;
 }
 
 // Seppia refused to start: KV for --ctx does not fit VRAM. With the auto:CAP
