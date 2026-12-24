@@ -2215,37 +2215,38 @@ function snapshotConfig() {
   return snap;
 }
 
+// True when two config snapshots carry the same preset-relevant values.
+function configsEqual(a, b) {
+  for (const k of PRESET_KEYS) {
+    if (JSON.stringify(a?.[k] ?? null) !== JSON.stringify(b?.[k] ?? null)) return false;
+  }
+  return true;
+}
+
 function applyPresetConfig(snap) {
   for (const k of PRESET_KEYS) if (k in snap) config[k] = snap[k];
   saveConfig();
 }
 
-// First call seeds a "Current setup" preset from config.json so the feature
-// has something to show; afterwards the store is whatever the user saved.
+// Loads the preset store. No auto-seeding: a "current" entry only exists in
+// the menu when the live config differs from every saved preset (see
+// cmdPresets), and a stale auto-seeded "Current setup" that merely mirrors
+// the live config is migrated away.
 function ensurePresetStore() {
   try {
     const raw = JSON.parse(fs.readFileSync(PRESET_FILE, 'utf8'));
     if (Array.isArray(raw.presets)) {
       if (!raw.best) raw.best = null;
+      const live = snapshotConfig();
+      const kept = raw.presets.filter((p) => !(p.name === 'Current setup' && configsEqual(p.config, live)));
+      if (kept.length !== raw.presets.length) {
+        raw.presets = kept;
+        try { fs.writeFileSync(PRESET_FILE, JSON.stringify(raw, null, 2)); } catch { /* best effort */ }
+      }
       return raw;
     }
   } catch { /* missing or corrupt */ }
-  const fresh = { presets: [], best: null };
-  if (!fs.existsSync(PRESET_FILE)) {
-    fresh.presets.push({
-      id: crypto.randomBytes(4).toString('hex'),
-      name: 'Current setup',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      config: snapshotConfig(),
-      bench: null,
-    });
-    try {
-      fs.mkdirSync(CONFIG_DIR, { recursive: true });
-      fs.writeFileSync(PRESET_FILE, JSON.stringify(fresh, null, 2));
-    } catch { /* read-only home — presets stay in memory */ }
-  }
-  return fresh;
+  return { presets: [], best: null };
 }
 
 function savePresetStore(store) {
@@ -2441,7 +2442,17 @@ async function cmdPresets() {
         value: p.id,
       });
     });
-    items.push({ label: 'Save current setup…', description: 'snapshot the live config as a preset', value: '__save__' });
+    const live = snapshotConfig();
+    const dirty = !store.presets.some((p) => configsEqual(p.config, live));
+    if (dirty) {
+      items.push({
+        label: 'current — unsaved changes',
+        color: 'magenta',
+        description: presetSummary({ config: live }),
+        value: '__current__',
+      });
+    }
+    if (!dirty) items.push({ label: 'Save current setup…', description: 'snapshot the live config as a preset', value: '__save__' });
     items.push({ label: 'Bench current setup…', description: 'throughput run, saved next to a preset', value: '__bench__' });
     const choice = await pick(
       `Config presets${config.activePreset ? ` · current: ${config.activePreset}` : ''}`,
@@ -2487,6 +2498,40 @@ async function cmdPresets() {
       }
       continue;
     }
+    if (choice === '__current__') {
+      const act = await pick('Current setup (unsaved changes)', [
+        { label: 'Save as new preset…', value: 'new' },
+        { label: 'Overwrite a preset…', description: 'copy the live config into an existing one', value: 'over' },
+        { label: 'Back', value: '__back__' },
+      ]);
+      if (act === 'new') {
+        const name = await promptText('Preset name:', `Preset ${store.presets.length + 1}`,
+          (x) => (x.trim() && !findPresetByName(store, x)) ? null : 'name required (must be unique)');
+        if (!name) continue;
+        store.presets.push({
+          id: crypto.randomBytes(4).toString('hex'),
+          name: name.trim(),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          config: snapshotConfig(),
+          bench: null,
+        });
+        savePresetStore(store);
+        console.log(green(`Saved "${name.trim()}".`));
+      } else if (act === 'over') {
+        const v = await pick('Overwrite which preset?', store.presets.map((p) => ({
+          label: p.name, description: presetSummary(p), value: p.id,
+        })));
+        const t = store.presets.find((x) => x.id === v);
+        if (t) {
+          t.config = snapshotConfig();
+          t.updatedAt = Date.now();
+          savePresetStore(store);
+          console.log(green(`Updated "${t.name}" from the live config.`));
+        }
+      }
+      continue;
+    }
     if (choice === '__bench__') { await benchCurrentSetup(); continue; }
     // A concrete preset (or the fastest record).
     let p = null;
@@ -2519,7 +2564,8 @@ async function cmdPresets() {
         await new Promise((r) => setTimeout(r, 1500));
       }
       const ok = await startServer();
-      if (ok && !DRY_RUN) {
+      if (!ok) { process.exitCode = 1; continue; }
+      if (!DRY_RUN) {
         let outcome = '';
         for (let i = 0; i < 3; i++) {
           outcome = await watchStartup();
@@ -2528,9 +2574,15 @@ async function cmdPresets() {
         if (outcome !== 'ready') {
           console.log(yellow(`Server did not come up (${outcome || 'retries exhausted'}).`));
           process.exitCode = 1;
+          continue;
         }
       }
-      continue;
+      if (DRY_RUN) continue;
+      // Same contract as the normal start flow: once the server is healthy the
+      // coding agent comes up — not another menu.
+      syncCopilotEntry();
+      await launchAiCli();
+      return true; // full flow done — callers back out instead of re-showing menus
     }
     if (act === 'apply') {
       applyPresetConfig(p.config);
@@ -3288,7 +3340,7 @@ async function main() {
         { label: 'Exit', value: 'quit' },
       ], {});
       if (!action || action === 'quit') return;
-      if (action === 'presets') { await cmdPresets(); continue; }
+      if (action === 'presets') { if (await cmdPresets()) return; continue; }
       if (action === 'config') { await cmdConfig(); continue; }
       if (action === 'bench') { await benchCurrentSetup(); continue; }
       break;
@@ -3349,7 +3401,7 @@ async function serverControlMenu(quiet) {
       { label: 'Exit (leave server running)', value: 'exit' },
     ], {});
     if (!action || action === 'exit') return;
-    if (action === 'presets') { await cmdPresets(); continue; }
+    if (action === 'presets') { if (await cmdPresets()) return; continue; }
     if (action === 'cli') {
       if (quiet) return;
       await launchAiCli(); // stops the server on exit when configured
