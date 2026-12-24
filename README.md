@@ -63,6 +63,7 @@ vision toggle, and agent detection (`which`-based, plus `~/.local/bin`, `~/.carg
 | `Seppi ai` | Launch a coding agent without touching the server |
 | `Seppi key` | Copy / regenerate / set the API key, move the key file |
 | `Seppi logs` | Last lines of the server log |
+| `Seppi update` | Update the seppia binary to the latest release (cu134/cu128 aware) |
 | `Seppi --help` | Help |
 
 Add `--vision=off` (or `--no-vision`) to any command to keep the vision tower out of memory for that run;
@@ -105,7 +106,17 @@ The CLI mirrors the [seppia-runner VS Code extension](https://github.com/Sait-t/
 Under **Advanced**:
 
 - **KV host parking** (`--kv-host-budget`) — off by default (fast path); `auto` or a size like `8gb` lets the KV cache exceed VRAM over PCIe for very long contexts
+- **Elastic KV grow** — on by default (server-side); Seppi can pass `--no-kv-grow` to keep the cache fixed-size
+- **Model preset (multi-model)** — generate a `models.ini` from your detected models and serve them all with `--models-preset` (seppia ≥ 0.8.3): one server, live model switching via `GET /v1/models`, no restarts. Pick which models join, which loads on startup; `--max-loaded-models` and `--queue-timeout-s` (default 600s) tune residency and cold-swap patience. Single-model mode remains the fallback when the file is missing or the server is older
+- **Spill mode** (`--spill-mode auto|hybrid|gpu`) — how spilled MoE experts execute (seppia ≥ 0.8.3)
+- **Draft tuning** (`--draft-tokens`, `--min-confidence`) — speculative-decoding knobs (seppia ≥ 0.8.3)
 - **Warmup prefix** — after the server is up, Seppi runs `seppia warmup` once per config change so turn 1 of every agent session restores a parked KV prefix instead of re-prefilling it
+
+New flags are only passed when the installed seppia supports them (version-gated), so older servers (0.8.0–0.8.2) keep working unchanged.
+
+### Updating the seppia binary
+
+`Seppi update` checks the latest [seppia release](https://github.com/sfumato-ai/seppia/releases), detects your CUDA variant from `nvidia-smi` (driver CUDA 13+ → **cu134**, else **cu128**; override with `--cuda cu134|cu128`, `SEPPIA_CUDA`, or the `cudaVariant` config), downloads the matching archive, verifies it against the release's `SHA256SUMS.txt`, and installs it over `%LOCALAPPDATA%\seppia`. It refuses to touch a running server — stop it first (`Seppi stop`).
 
 If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically. If the server dies mid-generation with `cudaErrorIllegalAddress` (illegal GPU memory access — usually VRAM overcommit), Seppi detects it in the log and offers a restart at half the context, which leaves KV-cache headroom. Either way the smaller context applies to that run only — your saved preference is never overwritten.
 

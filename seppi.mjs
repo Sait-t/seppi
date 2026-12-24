@@ -22,13 +22,14 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.7.6';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.8.0';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -83,8 +84,10 @@ const DEFAULTS = {
   host: '',
   hosts: ['127.0.0.1', '0.0.0.0'],
   port: 8003,
-  quant: 'kv=seal2',
-  embedHost: true,
+  // '' = omit --quant and let the seppia profile decide (v0.8.3 defaults KV to
+  // fp8-class on sm_89+). Saved configs keep whatever the user picked before.
+  quant: '',
+  embedHost: 'on', // 'auto' | 'on' | 'off' — BF16 embedding table placement
   // Wire format Copilot uses for this server (chatLanguageModels.json).
   apiType: 'chat-completions',
   // 0 = don't pass --thinking-answer-reserve; '' = don't pass --thinking-loop-guard.
@@ -114,6 +117,20 @@ const DEFAULTS = {
   loraDir: '',
   loraAdapters: [],
   extraArgs: '',
+  // v0.8.3 engine tuning (''/0 = omit the flag):
+  spillMode: '',      // spilled-MoE execution: auto | hybrid | gpu
+  moeHostBudget: '',  // MoE expert bytes pinned in host RAM: '' omit | auto | off | size
+  draftTokens: 0,     // speculative draft tokens per round
+  minConfidence: '',  // min draft confidence (0..1)
+  pleIo: '',          // PLE table IO: auto | ram | mmap | direct ('' = server auto)
+  pleCache: '',       // PLE host-RAM cache (--ple-cache): '' omit | auto | off | size
+  kvGrow: true,       // false passes --no-kv-grow (elastic KV growth)
+  // Multi-model serving (seppia >= 0.8.3): path to a models.ini preset; '' =
+  // single-model mode (positional MODEL).
+  modelsPreset: '',
+  maxLoadedModels: 1, // --max-loaded-models (omitted when <= 1)
+  queueTimeoutS: 600, // cold-swap headroom for --queue-timeout-s (preset mode)
+  cudaVariant: '',    // `seppi update` override: cu134 | cu128 ('' = auto)
   apiKeyPath: path.join(CONFIG_DIR, 'api.key'),
   lastCli: 'copilot',
   killServerOnExit: true,
@@ -128,6 +145,9 @@ function loadConfig() {
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
     config = { ...DEFAULTS, ...raw };
     if (!config.apiKeyPath) config.apiKeyPath = DEFAULTS.apiKeyPath;
+    // <= 1.8.x stored embedHost as a boolean; it is now 'auto'|'on'|'off'.
+    if (config.embedHost === true) config.embedHost = 'on';
+    else if (config.embedHost === false) config.embedHost = 'off';
     // <= 1.7.3 stored the vision mode and the mmproj path in one field, so
     // picking a mode wiped the path (and vice versa). Split them apart.
     if (config.vision && !VISION_MODES.has(config.vision)) {
@@ -163,6 +183,13 @@ const yellow = (s) => color('33', s);
 
 function clearLine() { if (isTTY) process.stdout.write('\r\x1b[2K'); }
 
+// Last cursor position per menu title: re-entering a menu (e.g. after Ctrl-C
+// in a submenu) restores where the user left off instead of jumping to top.
+const menuCursors = new Map();
+// Screen rows consumed by the most recent interactive frame (menu or prompt),
+// so the next pick() erases exactly that region instead of clearing the screen.
+let lastFrameRows = 0;
+
 // readline assembles multi-byte escape sequences (Windows can split arrow-key
 // sequences across data events) and delivers one whole key at a time.
 let keypressWired = false;
@@ -182,12 +209,28 @@ async function pick(title, items, opts = {}) {
   let filter = '';
   let cursor = 0;
   let drawableRows = 0;
+  // Erase exactly the previous menu frame (if any) — the terminal above it
+  // (shell output, logs, scrollback) is never touched.
+  if (lastFrameRows > 0) process.stdout.write(`\x1b[${lastFrameRows}F\x1b[J`);
 
   const shownItems = () => {
     const base = items.filter((it) => it.value !== 'skip');
     if (!filter) return base;
     const f = filter.toLowerCase();
     return base.filter((it) => `${it.label} ${it.description || ''}`.toLowerCase().includes(f));
+  };
+  const baseList = items.filter((it) => it.value !== 'skip');
+  // Open at the user's current selection when the caller knows it, else at
+  // the remembered cursor for this menu, else the top.
+  {
+    const ci = current === undefined || current === null ? -1
+      : baseList.findIndex((it) => it.value === current && it.enabled !== false);
+    if (ci >= 0) cursor = ci;
+    else if (menuCursors.has(title)) cursor = Math.max(0, Number(menuCursors.get(title)) || 0);
+  }
+  const rememberCursor = (item) => {
+    const bi = baseList.indexOf(item);
+    if (bi >= 0) menuCursors.set(title, bi);
   };
 
   // A line wider than the terminal wraps over several screen rows. Counting
@@ -231,6 +274,9 @@ async function pick(title, items, opts = {}) {
     const rows = lines.reduce((n, l) => n + screenRows(l), 0);
     process.stdout.write('\x1b[J\n' + lines.join('\n') + '\n');
     drawableRows = rows + 1;
+    // rows content + leading newline + the newline done() emits: what the
+    // next pick() moves over and erases to replace this frame in place.
+    lastFrameRows = rows + 2;
   };
 
   return new Promise((resolve) => {
@@ -257,13 +303,18 @@ async function pick(title, items, opts = {}) {
     };
     const onKey = (str, key) => {
       if (!key) return;
-      if (key.ctrl && key.name === 'c') { done(opts.cancelValue); return; }
+      if (key.ctrl && key.name === 'c') {
+        const shown = shownItems();
+        if (shown[cursor]) rememberCursor(shown[cursor]);
+        done(opts.cancelValue);
+        return;
+      }
       if (key.name === 'up') { cursor = nextEnabled(cursor, -1); render(); return; }
       if (key.name === 'down') { cursor = nextEnabled(cursor, 1); render(); return; }
       if (key.name === 'return' || key.name === 'enter' || key.name === 'tab') {
         const shown = shownItems();
         const item = shown[cursor];
-        if (item && item.enabled !== false) done(item.value);
+        if (item && item.enabled !== false) { rememberCursor(item); done(item.value); }
         return;
       }
       if (key.name === 'escape') { filter = ''; cursor = 0; render(); return; }
@@ -288,6 +339,7 @@ async function promptText(title, initial = '', validate) {
       process.stdin.removeListener('keypress', onKey);
       process.stdin.pause();
       process.stdout.write('\n');
+      lastFrameRows = 2; // one line + trailing newline
       resolve(v);
     };
     const redraw = () => {
@@ -346,7 +398,9 @@ function listModels() {
       if (gguf) {
         seen.add(dir.toLowerCase());
         models.push({ label: e.name, path: path.join(dir, gguf), root: dir });
-      } else if (safetensors) {
+      } else if (safetensors && !/dflash/i.test(e.name)) {
+        // Drafters (e.g. Qwen4-35B-A3B-Dflash2) are weights for --drafter-path,
+        // not servable models — keep them out of the model lists.
         seen.add(dir.toLowerCase());
         models.push({ label: e.name, path: dir, root: dir });
       }
@@ -468,39 +522,106 @@ function findSeppiaExe() {
   return null;
 }
 
-function buildArgs(modelPath) {
-  const args = ['serve', path.resolve(modelPath)];
-  if (config.host) args.push('--host', config.host);
-  if (config.drafter && config.drafter !== 'none') {
-    args.push('--drafter', config.drafter);
-    if (config.drafter === 'dflash2') {
-      const dp = findDrafterPath(modelPath);
-      if (dp) args.push('--drafter-path', dp);
-    }
+// ---------------------------------------------------------------------------
+// Version gate: only pass flags the installed server understands
+// ---------------------------------------------------------------------------
+
+let seppiaVersionCache; // undefined = not probed yet; '' = probe failed
+function seppiaVersion(exe) {
+  if (seppiaVersionCache !== undefined) return seppiaVersionCache;
+  seppiaVersionCache = '';
+  try {
+    const r = spawnSync(exe || findSeppiaExe() || 'seppia', ['--version'],
+      { encoding: 'utf8', timeout: 10000, windowsHide: true });
+    const m = String(r.stdout || '').match(/(\d+\.\d+(?:\.\d+)?)/);
+    if (m) seppiaVersionCache = m[1];
+  } catch { /* no exe / timeout */ }
+  return seppiaVersionCache;
+}
+
+function versionAtLeast(v, min) {
+  const a = String(v).split('.').map(Number);
+  const b = String(min).split('.').map(Number);
+  for (let i = 0; i < b.length; i++) {
+    if ((a[i] || 0) > (b[i] || 0)) return true;
+    if ((a[i] || 0) < (b[i] || 0)) return false;
   }
-  if (config.quant) args.push('--quant', config.quant);
-  args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
-  const prefillChunk = Number(config.prefillChunk) || 0;
-  if (prefillChunk > 0) args.push('--prefill-chunk', String(prefillChunk));
-  // Seppia wants the value glued on for these: `--vision=off`, not `--vision off`.
-  const reserve = Number(config.thinkingReserve) || 0;
-  if (reserve > 0) args.push(`--thinking-answer-reserve=${reserve}`);
-  const guard = String(config.thinkingGuard || '').trim();
-  if (guard) args.push(`--thinking-loop-guard=${guard}`);
-  const visionMode = String(config.vision || '').trim();
-  if (visionMode) args.push(`--vision=${visionMode}`);
-  const visionPath = expand(String(config.visionPath || '').trim());
-  // The engine rejects --vision-path together with --vision=off.
-  if (visionPath && visionMode !== 'off') args.push(`--vision-path=${visionPath}`);
-  if (config.embedHost) args.push('--embed-host');
-  if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
-  if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
-  if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
-  const loraDir = expand(String(config.loraDir || ''));
-  if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
-  for (const entry of config.loraAdapters || []) {
-    const p = expand(String(entry).trim());
-    if (p) args.push('--lora', p);
+  return true;
+}
+
+// True when the installed server supports `min`. An unknown version returns
+// false: never pass flags an old server would reject.
+function serverSupports(min, exe) {
+  const v = seppiaVersion(exe);
+  return !!v && versionAtLeast(v, min);
+}
+
+function buildArgs(modelPath) {
+  // Multi-model preset mode (seppia >= 0.8.3): the INI carries the engine
+  // flags; the command line only gets server-wide ones. Falls back to the
+  // single-model form when the file is missing or the server is too old.
+  const preset = expand(String(config.modelsPreset || '').trim());
+  const presetMode = !!(preset && fs.existsSync(preset) && serverSupports('0.8.3'));
+  if (config.modelsPreset && !presetMode) {
+    console.log(yellow('models preset inactive (file missing or seppia < 0.8.3) — using single-model mode'));
+  }
+  const args = presetMode ? ['serve', '--models-preset', preset] : ['serve', path.resolve(modelPath)];
+  if (config.host) args.push('--host', config.host);
+  if (presetMode) {
+    const mlm = Number(config.maxLoadedModels) || 0;
+    if (mlm > 1) args.push('--max-loaded-models', String(mlm));
+    const qts = Number(config.queueTimeoutS) || 0;
+    if (qts > 0) args.push('--queue-timeout-s', String(qts));
+  } else {
+    if (config.drafter && config.drafter !== 'none') {
+      args.push('--drafter', config.drafter);
+      if (config.drafter === 'dflash2') {
+        const dp = findDrafterPath(modelPath);
+        if (dp) args.push('--drafter-path', dp);
+      }
+    }
+    if (config.quant) args.push('--quant', config.quant);
+    args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
+    const prefillChunk = Number(config.prefillChunk) || 0;
+    if (prefillChunk > 0) args.push('--prefill-chunk', String(prefillChunk));
+    // Seppia wants the value glued on for these: `--vision=off`, not `--vision off`.
+    const reserve = Number(config.thinkingReserve) || 0;
+    if (reserve > 0) args.push(`--thinking-answer-reserve=${reserve}`);
+    const guard = String(config.thinkingGuard || '').trim();
+    if (guard) args.push(`--thinking-loop-guard=${guard}`);
+    const visionMode = String(config.vision || '').trim();
+    if (visionMode) args.push(`--vision=${visionMode}`);
+    const visionPath = expand(String(config.visionPath || '').trim());
+    // The engine rejects --vision-path together with --vision=off.
+    if (visionPath && visionMode !== 'off') args.push(`--vision-path=${visionPath}`);
+    const embedHost = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
+    if (embedHost === 'on') args.push('--embed-host');
+    else if (embedHost === 'off') args.push('--no-embed-host');
+    if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
+    if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
+    if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
+    if (config.kvGrow === false) args.push('--no-kv-grow');
+    // v0.8.3 engine tuning — gated: older servers reject unknown flags.
+    if (serverSupports('0.8.3')) {
+      const spill = String(config.spillMode || '').trim();
+      if (spill) args.push('--spill-mode', spill);
+      const moeHost = String(config.moeHostBudget || '').trim();
+      if (moeHost) args.push('--moe-host-budget', moeHost);
+      const draftTokens = Number(config.draftTokens) || 0;
+      if (draftTokens > 0) args.push('--draft-tokens', String(draftTokens));
+      const minConf = String(config.minConfidence || '').trim();
+      if (minConf) args.push(`--min-confidence=${minConf}`);
+      const pleCache = String(config.pleCache || '').trim();
+      if (pleCache) args.push('--ple-cache', pleCache);
+    }
+    const pleIo = String(config.pleIo || '').trim();
+    if (pleIo) args.push('--ple-io', pleIo);
+    const loraDir = expand(String(config.loraDir || ''));
+    if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
+    for (const entry of config.loraAdapters || []) {
+      const p = expand(String(entry).trim());
+      if (p) args.push('--lora', p);
+    }
   }
   args.push('--port', String(config.port));
   const keyFile = resolveApiKey(modelPath);
@@ -582,16 +703,21 @@ async function startServer() {
     console.log(yellow('A server is already answering on port ' + config.port + ' — adopting it.'));
     return true;
   }
-  const models = listModels();
-  let modelPath = expand(config.modelPath || '');
-  if (!modelPath || !fs.existsSync(modelPath)) {
-    if (models.length === 0) {
-      console.error('No models found. Add folders via `seppi config` (model folders).');
-      return false;
+  const presetPath = expand(String(config.modelsPreset || '').trim());
+  const presetMode = !!(presetPath && fs.existsSync(presetPath) && serverSupports('0.8.3'));
+  let modelPath = '';
+  if (!presetMode) {
+    const models = listModels();
+    modelPath = expand(config.modelPath || '');
+    if (!modelPath || !fs.existsSync(modelPath)) {
+      if (models.length === 0) {
+        console.error('No models found. Add folders via `seppi config` (model folders).');
+        return false;
+      }
+      modelPath = models[0].path;
+      config.modelPath = modelPath;
+      saveConfig();
     }
-    modelPath = models[0].path;
-    config.modelPath = modelPath;
-    saveConfig();
   }
   const exe = findSeppiaExe();
   if (!exe) {
@@ -618,7 +744,7 @@ async function startServer() {
       console.log(yellow(`warning: seppia already running (PID ${strays.join(', ')}) — a second instance may fail on host RAM`));
     }
   }
-  if (config.drafter === 'dflash2' && !findDrafterPath(modelPath)) {
+  if (!presetMode && config.drafter === 'dflash2' && !findDrafterPath(modelPath)) {
     console.log(yellow('warning: dflash2 selected but no drafter weights found next to the model'));
   }
   const args = buildArgs(modelPath);
@@ -627,7 +753,8 @@ async function startServer() {
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
   const shownCtx = ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize);
   const visionShown = [config.vision || 'auto', config.visionPath ? path.basename(config.visionPath) : null].filter(Boolean).join(' + ');
-  console.log(cyan(`Starting seppia: model=${path.basename(modelPath)} drafter=${config.drafter} ctx-max=${shownCtx} vision=${visionShown} port=${config.port} host=${config.host || '(default)'}`));
+  const shownModel = presetMode ? `preset:${path.basename(presetPath)}` : path.basename(modelPath);
+  console.log(cyan(`Starting seppia: model=${shownModel} drafter=${presetMode ? '(preset)' : config.drafter} ctx-max=${presetMode ? '(preset)' : shownCtx} vision=${presetMode ? '(preset)' : visionShown} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
 
@@ -677,7 +804,7 @@ async function startServer() {
       `start /min "Seppia server" powershell -NoProfile -ExecutionPolicy Bypass -File "${ps1}"`], {
       detached: true,
       stdio: 'ignore',
-      cwd: path.dirname(path.resolve(modelPath)),
+      cwd: path.dirname(path.resolve(modelPath || CONFIG_DIR)),
       windowsVerbatimArguments: true,
       windowsHide: true,
     });
@@ -688,7 +815,7 @@ async function startServer() {
     const child = spawn(exe, args, {
       detached: true,
       stdio: ['ignore', out, out],
-      cwd: path.dirname(path.resolve(modelPath)),
+      cwd: path.dirname(path.resolve(modelPath || CONFIG_DIR)),
     });
     child.unref();
   }
@@ -762,9 +889,33 @@ function warmupEngineArgs(modelPath) {
   const visionPath = expand(String(config.visionPath || '').trim());
   // The engine rejects --vision-path together with --vision=off.
   if (visionPath && visionMode !== 'off') args.push(`--vision-path=${visionPath}`);
-  if (config.embedHost) args.push('--embed-host');
+  const embedHost = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
+  if (embedHost === 'on') args.push('--embed-host');
+  else if (embedHost === 'off') args.push('--no-embed-host');
   if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
   if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
+  if (config.kvGrow === false) args.push('--no-kv-grow');
+  // v0.8.3 engine tuning — gated: older servers reject unknown flags.
+  if (serverSupports('0.8.3')) {
+    const spill = String(config.spillMode || '').trim();
+    if (spill) args.push('--spill-mode', spill);
+    const moeHost = String(config.moeHostBudget || '').trim();
+    if (moeHost) args.push('--moe-host-budget', moeHost);
+    const draftTokens = Number(config.draftTokens) || 0;
+    if (draftTokens > 0) args.push('--draft-tokens', String(draftTokens));
+    const minConf = String(config.minConfidence || '').trim();
+    if (minConf) args.push(`--min-confidence=${minConf}`);
+    const pleCache = String(config.pleCache || '').trim();
+    if (pleCache) args.push('--ple-cache', pleCache);
+  }
+  const pleIo = String(config.pleIo || '').trim();
+  if (pleIo) args.push('--ple-io', pleIo);
+  const loraDir = expand(String(config.loraDir || ''));
+  if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
+  for (const entry of config.loraAdapters || []) {
+    const p = expand(String(entry).trim());
+    if (p) args.push('--lora', p);
+  }
   return args;
 }
 
@@ -817,6 +968,7 @@ async function watchStartup() {
   let lastErr = '';
   let lastInfo = '';
   let beat = t0;
+  const hintsSeen = new Set(); // one-shot banner diagnostics
   while (Date.now() < deadline) {
     if (await probeServer(1000)) {
       console.log(green(`Server is ready (${Math.round((Date.now() - t0) / 1000)}s).`));
@@ -845,6 +997,22 @@ async function watchStartup() {
       else lastInfo = t;
     }
     scanned = tail.length;
+    // v0.8.3 renders CLI conflict groups and spec-disable reasons in the
+    // startup banner — surface them once instead of letting the server run
+    // with a silently degraded configuration.
+    for (const line of tail.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      if (!hintsSeen.has('conflict') && /mutually exclusive|conflicting (options|flags)|option conflict/i.test(t)) {
+        hintsSeen.add('conflict');
+        console.log(yellow(`startup conflict: ${t.slice(0, 160)}`));
+        console.log(yellow('  check the assembled flags (seppi --dry-run): preset and single-model args cannot mix.'));
+      }
+      if (!hintsSeen.has('spec') && /(?:spec|drafter|mtp)\b[^\n]{0,80}(?:disabled|unavailable|not supported)|disable[^\n]{0,40}(?:spec|drafter)/i.test(t)) {
+        hintsSeen.add('spec');
+        console.log(dim(`note: ${t.slice(0, 160)}`));
+      }
+    }
     const m = tail.match(/requested context \((\d+) tokens?, ([\d.]+) MiB KV\) exceeds .*?\(([\d.]+) MiB\)/);
     if (m) {
       return (await handleVramShortfall(m)) ? 'retry' : 'dismissed';
@@ -1130,6 +1298,24 @@ function fmtCtx(n) {
   return i >= 0 ? `${CTX_LABELS[i]} (${n.toLocaleString('en-US')} tokens)` : `${n} tokens`;
 }
 
+// The Model tab: choose a model, or manage the multi-model preset.
+async function pickModelEntry() {
+  const v = await pick('Model', [
+    {
+      label: 'Choose model…',
+      description: config.modelPath ? path.basename(path.dirname(expand(config.modelPath))) : '(not set)',
+      value: 'choose',
+    },
+    {
+      label: 'Model preset (multi-model)…',
+      description: config.modelsPreset ? config.modelsPreset : 'off — single-model mode',
+      value: 'preset',
+    },
+  ], { current: 'choose' });
+  if (v === 'choose') await pickModel();
+  else if (v === 'preset') await pickPreset();
+}
+
 async function pickModel() {
   const models = listModels();
   if (models.length === 0) {
@@ -1194,18 +1380,22 @@ function apiPath(apiType) {
 }
 
 // KV presets offset the memory-vs-quality trade-off roughly in order.
+// Since seppia 0.8.3 the ternary/k8v4/int4/fp4 formats are Inkling-2-Mini
+// only — other families accept bf16/fp8/int8/seal2..seal42 and reject the
+// rest at startup, so the picker marks them.
+const INKLING_ONLY_KV = new Set(['k8v4', 'tq3', 'tq4', 'int4', 'fp4']);
 const KV_PRESETS = [
   ['seal2', '2-bit SealKV — smallest KV cache'],
   ['seal3', '3-bit SealKV'],
   ['seal4', '4-bit SealKV'],
   ['seal42', '4.2-bit SealKV'],
-  ['tq3', '3-bit ternary'],
-  ['tq4', '4-bit ternary'],
-  ['k8v4', 'int8 keys / 4-bit values'],
+  ['tq3', '3-bit ternary (Inkling-2 only)'],
+  ['tq4', '4-bit ternary (Inkling-2 only)'],
+  ['k8v4', 'int8 keys / 4-bit values (Inkling-2 only)'],
   ['fp8', '8-bit float — near-lossless'],
   ['int8', '8-bit integer'],
-  ['int4', '4-bit integer'],
-  ['fp4', '4-bit float'],
+  ['int4', '4-bit integer (Inkling-2 only)'],
+  ['fp4', '4-bit float (Inkling-2 only)'],
   ['bf16', 'bfloat16 — largest, exact'],
 ];
 
@@ -1234,6 +1424,18 @@ async function pickKv() {
     config.quant = v;
   }
   saveConfig();
+  warnInklingOnlyKv();
+}
+
+// seppia >= 0.8.3 rejects Inkling-2-only KV formats for every other family.
+// Best-effort name check: warn, don't block (the startup watcher catches the
+// server's own rejection too).
+function warnInklingOnlyKv() {
+  const m = String(config.quant || '').match(/(?:^|,)kv=([a-z0-9_]+)/i);
+  const kv = m && m[1].toLowerCase();
+  if (kv && INKLING_ONLY_KV.has(kv) && !/inkling/i.test(String(config.modelPath || ''))) {
+    console.log(yellow(`warning: kv=${kv} is Inkling-2-only — seppia >= 0.8.3 rejects it for other model families`));
+  }
 }
 
 async function pickReserve() {
@@ -1271,7 +1473,7 @@ async function pickApiType() {
     'responses': 'OpenAI Responses (/v1/responses)',
     'messages': 'Anthropic Messages (/v1/messages)',
   };
-  const v = await pick('Copilot API type',
+  const v = await pick('API type',
     API_TYPES.map((t) => ({ label: t, description: descriptions[t], value: t })),
     { current: config.apiType });
   if (v === undefined) return;
@@ -1360,6 +1562,25 @@ async function pickKvHost() {
   saveConfig();
 }
 
+async function pickMoeHost() {
+  const cur = String(config.moeHostBudget || '').trim();
+  const v = await pick('MoE host budget', [
+    { label: '(omit — server default)', description: 'planner decides how many expert layers stay in host RAM', value: '' },
+    { label: 'auto', description: 'explicit auto budget', value: 'auto' },
+    { label: 'off', description: 'no host backing — every expert layer must fit in VRAM', value: 'off' },
+    { label: 'custom size…', description: 'cap pinned host RAM for experts, e.g. 8gb', value: '__custom__' },
+  ], { current: config.moeHostBudget || '' });
+  if (v === undefined) return;
+  if (v !== '__custom__') {
+    config.moeHostBudget = v;
+    saveConfig();
+    return;
+  }
+  const t = await promptText('MoE host budget (size+unit, e.g. 8gb):', cur && cur !== 'auto' ? cur : '',
+    (x) => (!x || /^\d+(\.\d+)?\s?(b|k|kb|m|mb|g|gb)$/i.test(x.trim())) ? null : 'use a size with unit, e.g. 8gb');
+  if (t !== undefined) { config.moeHostBudget = t.trim(); saveConfig(); }
+}
+
 async function pickKvDisk() {
   const current = String(config.kvDisk || '');
   const items = [
@@ -1408,7 +1629,7 @@ async function pickLora() {
       value: f,
     }));
     items.push({ label: 'Done', description: `save ${chosen.length} adapter(s)`, value: '__done__' });
-    const sel = await pick(`Adapters in ${path.basename(dir)} (toggle, then Done)`, items);
+    const sel = await pick(`Adapters in ${path.basename(dir)} (toggle, then Done)`, items, { clearScreen: true });
     if (sel === undefined || sel === '__done__') break;
     if (chosen.includes(sel)) chosen.splice(chosen.indexOf(sel), 1);
     else chosen.push(sel);
@@ -1430,33 +1651,234 @@ async function pickPrefillChunk() {
   if (t !== undefined) { config.prefillChunk = Number(t); saveConfig(); }
 }
 
+// ---------------------------------------------------------------------------
+// Multi-model presets (seppia >= 0.8.3, --models-preset)
+// ---------------------------------------------------------------------------
+
+function slugId(name) {
+  return String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'model';
+}
+
+// Generates ~/.seppi/models.ini from the detected models: the user toggles
+// which folders join the preset, picks one to load on startup, and the shared
+// [*] section inherits the current engine preferences (ctx/drafter/quant/...).
+async function generateModelsPreset() {
+  const models = listModels();
+  if (!models.length) {
+    console.log('No models found. Add folders via `seppi config` → Model search folders.');
+    return;
+  }
+  const chosen = [];
+  for (;;) {
+    const items = models.map((m) => ({
+      label: `${chosen.some((c) => c.path === m.path) ? '[x] ' : '[ ] '}${m.label}`,
+      description: m.root,
+      value: m.path,
+    }));
+    items.push({ label: 'Done', description: chosen.length ? `${chosen.length} selected` : 'select at least one', value: '__done__' });
+    const sel = await pick('Models in the preset (toggle, then Done)', items, { clearScreen: true });
+    if (sel === undefined || sel === '__done__') break;
+    const i = chosen.findIndex((c) => c.path === sel);
+    if (i >= 0) chosen.splice(i, 1);
+    else {
+      const m = models.find((x) => x.path === sel);
+      if (m) chosen.push(m);
+    }
+  }
+  if (!chosen.length) { console.log('Preset not changed (no models selected).'); return; }
+
+  // Stable section ids (the /v1/models names), de-duplicated.
+  const ids = new Map();
+  const used = new Set();
+  for (const m of chosen) {
+    const base = slugId(m.label);
+    let id = base;
+    for (let n = 2; used.has(id); n++) id = `${base}-${n}`;
+    used.add(id);
+    ids.set(m.path, id);
+  }
+
+  const losItems = chosen.map((m) => ({ label: m.label, description: ids.get(m.path), value: ids.get(m.path) }));
+  losItems.push({ label: '(lazy — load on first request)', description: 'no load-on-startup', value: '' });
+  const los = await pick('Load on startup', losItems);
+  if (los === undefined) return;
+
+  const p = path.join(CONFIG_DIR, 'models.ini');
+  const lines = ['version = 1', '', '[*]'];
+  if (los) lines.push(`load-on-startup = ${los}`);
+  lines.push(`ctx = ${ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize)}`);
+  if (config.drafter && config.drafter !== 'none') lines.push(`drafter = ${config.drafter}`);
+  if (config.quant) lines.push(`quant = ${config.quant}`);
+  const ehPreset = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
+  if (ehPreset === 'on') lines.push('embed-host = on');
+  else if (ehPreset === 'off') lines.push('embed-host = off');
+  if (String(config.pleIo || '').trim()) lines.push(`ple-io = ${String(config.pleIo).trim()}`);
+  if (String(config.pleCache || '').trim()) lines.push(`ple-cache = ${String(config.pleCache).trim()}`);
+  if (String(config.moeHostBudget || '').trim()) lines.push(`moe-host-budget = ${String(config.moeHostBudget).trim()}`);
+  const visionMode = String(config.vision || '').trim();
+  if (visionMode) lines.push(`vision = ${visionMode}`);
+  const visionPath = expand(String(config.visionPath || '').trim());
+  if (visionPath && visionMode !== 'off') lines.push(`vision-path = ${visionPath}`);
+  lines.push('');
+  for (const m of chosen) {
+    lines.push(`[${ids.get(m.path)}]`);
+    lines.push(`model = ${m.path}`);
+    // No `alias =` line on purpose: seppia treats alias as the model ID
+    // (it replaces the section name), which would desync load-on-startup.
+    // dflash2 weights are model-relative: single-model mode discovers them
+    // via findDrafterPath(), so the INI must carry the path explicitly.
+    if (config.drafter === 'dflash2') {
+      const dp = findDrafterPath(m.path);
+      if (dp) lines.push(`drafter-path = ${dp}`);
+      else console.log(yellow(`warning: dflash2 selected but no drafter weights found for ${m.label}`));
+    }
+    lines.push('');
+  }
+  fs.writeFileSync(p, lines.join('\r\n'));
+  config.modelsPreset = p;
+  saveConfig();
+  console.log(green(`Wrote ${p} (${chosen.length} model${chosen.length === 1 ? '' : 's'}) — seppi now launches with --models-preset.`));
+  console.log(dim(`Per-model tuning: edit the INI, or restart the server after changes. Max loaded: config → Advanced → Max loaded models.`));
+}
+
+async function pickPreset() {
+  const cur = String(config.modelsPreset || '');
+  const exists = cur && fs.existsSync(expand(cur));
+  const action = await pick('Model preset (multi-model)', [
+    {
+      label: exists ? 'Regenerate models.ini…' : 'Generate models.ini…',
+      description: 'pick models + load-on-startup from detected folders',
+      value: 'gen',
+    },
+    { label: 'Use an existing file…', description: 'a models.ini you manage elsewhere', value: 'existing' },
+    {
+      label: 'Turn off (single-model mode)',
+      description: exists || cur ? `currently: ${cur}` : 'already off',
+      value: 'off',
+    },
+  ]);
+  if (action === 'gen') return generateModelsPreset();
+  if (action === 'existing') {
+    const t = await promptText('models.ini path (empty = off):', cur,
+      (x) => (!x || fs.existsSync(expand(x))) ? null : 'file not found');
+    if (t !== undefined) { config.modelsPreset = t ? expand(t) : ''; saveConfig(); }
+    return;
+  }
+  if (action === 'off') { config.modelsPreset = ''; saveConfig(); }
+}
+
+async function pickEmbedHost() {
+  const cur = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || 'auto');
+  const v = await pick('Embed host RAM', [
+    { label: 'auto', description: 'memory planner decides (server default)', value: 'auto' },
+    { label: 'on', description: '--embed-host: BF16 table in pinned host RAM — frees VRAM', value: 'on' },
+    { label: 'off', description: '--no-embed-host: keep the table in VRAM', value: 'off' },
+  ], { current: cur });
+  if (v !== undefined) { config.embedHost = v; saveConfig(); }
+}
+
+async function pickPleIo() {
+  const v = await pick('PLE table IO', [
+    { label: 'auto (server)', description: 'pinned RAM → mmap → direct, as resources allow', value: '' },
+    { label: 'ram', description: 'pin the table in host RAM — fastest; needs pin budget', value: 'ram' },
+    { label: 'mmap', description: 'OS page cache', value: 'mmap' },
+    { label: 'direct', description: 'batched O_DIRECT NVMe streaming (low-RAM path)', value: 'direct' },
+  ], { current: String(config.pleIo || '') });
+  if (v !== undefined) { config.pleIo = v; saveConfig(); }
+}
+
+async function pickPleCache() {
+  const cur = String(config.pleCache || '').trim();
+  const v = await pick('PLE cache (--ple-cache)', [
+    { label: 'auto (server)', description: 'bounded host-RAM cache, omit the flag', value: '' },
+    { label: 'off', description: 'disable the cache', value: 'off' },
+    { label: 'custom size…', description: 'MiB integer or size+unit (e.g. 512mb, 2gb)', value: '__custom__' },
+  ], { current: cur === 'off' ? 'off' : cur && cur !== 'auto' ? '__custom__' : '' });
+  if (v === undefined) return;
+  if (v !== '__custom__') { config.pleCache = v; saveConfig(); return; }
+  const t = await promptText('PLE cache (auto, off, or a size; empty = omit):', cur,
+    (x) => (!x.trim() || /^(auto|off|none|\d+(\.\d+)?(kib|mib|gib|kb|mb|gb|k|m|g|b)?)$/i.test(x.trim())) ? null : 'auto, off, or a size like 512mb');
+  if (t !== undefined) { config.pleCache = t.trim(); saveConfig(); }
+}
+
+async function pickSpillMode() {
+  const v = await pick('Spill mode (seppia >= 0.8.3)', [
+    { label: 'auto (server default)', description: 'hybrid when the CPU can compute misses, else gpu', value: '' },
+    { label: 'hybrid', description: 'CPU miss-compute + GPU LRU for spilled MoE experts', value: 'hybrid' },
+    { label: 'gpu', description: 'GPU-only LRU cache for spilled experts', value: 'gpu' },
+  ], { current: String(config.spillMode || '') });
+  if (v !== undefined) { config.spillMode = v; saveConfig(); }
+}
+
+async function pickDraftTuning() {
+  const t = await promptText('Draft tokens per round (0 = server default):', String(Number(config.draftTokens) || 0),
+    (x) => /^\d+$/.test(x) ? null : 'enter a non-negative integer');
+  if (t !== undefined) { config.draftTokens = Number(t); saveConfig(); }
+  const c = await promptText('Min draft confidence 0..1 (empty = server default):', String(config.minConfidence || ''),
+    (x) => (!x || (Number(x) >= 0 && Number(x) <= 1)) ? null : 'enter 0..1 or empty');
+  if (c !== undefined) { config.minConfidence = c.trim(); saveConfig(); }
+}
+
 async function pickAdvanced() {
-  const action = await pick('Advanced', [
-    { label: 'Embed host RAM', description: config.embedHost ? 'on (--embed-host)' : 'off', value: 'embed' },
+  for (;;) {
+    const action = await pick('Advanced', [
+    { label: 'Elastic KV grow', description: config.kvGrow === false ? 'off (--no-kv-grow)' : 'on (server default)', value: 'kvgrow' },
+    {
+      label: 'Answer reserve',
+      description: config.thinkingReserve > 0 ? `${config.thinkingReserve} tokens` : 'off',
+      value: 'reserve',
+    },
+    {
+      label: 'Thinking loop guard',
+      description: config.thinkingGuard || 'default (not passed)',
+      value: 'guard',
+    },
     { label: 'VRAM budget', description: config.vramBudget || '(unset)', value: 'vram' },
     { label: 'KV host parking', description: config.kvHostBudget || 'off (fast)', value: 'kvh' },
     { label: 'KV disk parking', description: config.kvDisk || 'off', value: 'kvd' },
+    { label: 'MoE host budget', description: config.moeHostBudget || 'auto (server)', value: 'mohb' },
     { label: 'Prefill chunk', description: (Number(config.prefillChunk) > 0) ? `${config.prefillChunk} tokens` : 'server default', value: 'prefill' },
     { label: 'Warmup prefix', description: config.warmup === false ? 'off' : 'on', value: 'warmup' },
+    { label: 'Max loaded models', description: String(Number(config.maxLoadedModels) || 1), value: 'mlm' },
+    { label: 'Queue timeout (s)', description: `cold-swap headroom: ${Number(config.queueTimeoutS) || 0}`, value: 'qts' },
+    { label: 'Draft tuning', description: `${Number(config.draftTokens) || 'auto'} tokens · confidence ${config.minConfidence || 'auto'}`, value: 'draft' },
     { label: 'LoRA adapters', description: (config.loraAdapters || []).length ? (config.loraAdapters || []).join(', ') : (config.loraDir ? config.loraDir : '(none)'), value: 'lora' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
     { label: 'Model search folders', description: (config.modelFolders || []).join(', ') || defaultModelRoots().join(', '), value: 'folders' },
     { label: 'Back', value: '__back__' },
   ], { current: null });
-  if (!action || action === '__back__') return;
-  if (action === 'embed') {
-    config.embedHost = !config.embedHost; saveConfig();
-  } else if (action === 'vram') {
+    if (action === '__back__') return;
+    if (!action) return; // Ctrl-C on Advanced → main settings menu (submenu cancels stay here)
+    if (action === 'reserve') {
+      await pickReserve();
+    } else if (action === 'guard') {
+      await pickGuard();
+    } else if (action === 'vram') {
     await pickVram();
   } else if (action === 'kvh') {
     await pickKvHost();
   } else if (action === 'kvd') {
     await pickKvDisk();
+  } else if (action === 'mohb') {
+    await pickMoeHost();
   } else if (action === 'prefill') {
     await pickPrefillChunk();
   } else if (action === 'warmup') {
     config.warmup = config.warmup !== false;
     if (config.warmup === false) config.warmupKey = '';
+    saveConfig();
+  } else if (action === 'mlm') {
+    const t = await promptText('Max loaded models (1 = swap on demand):', String(Number(config.maxLoadedModels) || 1),
+      (x) => /^\d+$/.test(x) && Number(x) >= 1 ? null : 'enter an integer >= 1');
+    if (t !== undefined) { config.maxLoadedModels = Number(t); saveConfig(); }
+  } else if (action === 'qts') {
+    const t = await promptText('Queue timeout seconds for model swaps (0 = server default 60):', String(Number(config.queueTimeoutS) || 0),
+      (x) => /^\d+$/.test(x) ? null : 'enter a non-negative integer');
+    if (t !== undefined) { config.queueTimeoutS = Number(t); saveConfig(); }
+  } else if (action === 'draft') {
+    await pickDraftTuning();
+  } else if (action === 'kvgrow') {
+    config.kvGrow = config.kvGrow === false;
     saveConfig();
   } else if (action === 'lora') {
     await pickLora();
@@ -1470,6 +1892,7 @@ async function pickAdvanced() {
       saveConfig();
     }
   }
+  } // end for(;;) — Ctrl-C re-renders Advanced instead of escaping to the main menu
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,6 +2031,197 @@ function syncCopilotEntry() {
 }
 
 // ---------------------------------------------------------------------------
+// seppi update — keep the seppia binary current (cu134/cu128 aware)
+// ---------------------------------------------------------------------------
+
+function httpsGetJson(urlString) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(urlString, { headers: { 'User-Agent': 'seppi', Accept: 'application/vnd.github+json' } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP ' + res.statusCode)); return; }
+        try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('timeout')));
+  });
+}
+
+async function downloadText(url) {
+  try {
+    const res = await httpsGetText(url);
+    return res;
+  } catch { return ''; }
+}
+
+function httpsGetText(urlString) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlString);
+    const req = https.get(u, { headers: { 'User-Agent': 'seppi' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        resolve(httpsGetText(res.headers.location));
+        return;
+      }
+      if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP ' + res.statusCode)); return; }
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => resolve(body));
+    });
+    req.on('error', reject);
+    req.setTimeout(20000, () => req.destroy(new Error('timeout')));
+  });
+}
+
+function downloadFile(url, dest) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const req = https.get(u, { headers: { 'User-Agent': 'seppi' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        downloadFile(res.headers.location, dest).then(resolve, reject);
+        return;
+      }
+      if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP ' + res.statusCode)); return; }
+      const total = parseInt(res.headers['content-length'] || '0', 10);
+      const out = fs.createWriteStream(dest);
+      let received = 0;
+      let lastPct = -1;
+      res.on('data', (d) => {
+        received += d.length;
+        if (total) {
+          const pct = Math.floor((received / total) * 20);
+          if (pct !== lastPct) {
+            lastPct = pct;
+            process.stdout.write(`\r  ${(received / 1e6).toFixed(0)} MB / ${(total / 1e6).toFixed(0)} MB (${pct * 5}%)`);
+          }
+        }
+      });
+      res.pipe(out);
+      out.on('finish', () => { process.stdout.write('\n'); resolve(); });
+      out.on('error', reject);
+    });
+    req.on('error', reject);
+  });
+}
+
+// NVIDIA driver's CUDA level -> the cu variant upstream installers pick.
+// Newer drivers (R570+/CUDA 13) print "CUDA UMD Version:" instead of the
+// legacy "CUDA Version:" — match both (upstream PR #518). Override order:
+// --cuda flag/SEPPIA_CUDA env/config cudaVariant > detection > cu128.
+function detectCudaVariant() {
+  const override = String(process.env.SEPPIA_CUDA || config.cudaVariant || '').trim().toLowerCase();
+  if (override === 'cu134' || override === 'cu128') return override;
+  try {
+    const r = spawnSync('nvidia-smi', { encoding: 'utf8', timeout: 8000, windowsHide: true });
+    const m = String(r.stdout || '').match(/CUDA(?:\s+UMD)?\s+Version:\s*(\d+)/);
+    return m && parseInt(m[1], 10) >= 13 ? 'cu134' : 'cu128';
+  } catch { return 'cu128'; }
+}
+
+async function cmdUpdate(argv) {
+  const yes = argv.includes('-y') || argv.includes('--yes');
+  const exe = findSeppiaExe();
+  if (!exe) { console.error('Could not find the `seppia` executable.'); process.exitCode = 1; return; }
+  const installed = seppiaVersion(exe);
+  console.log(`Installed: ${installed || 'unknown version'} at ${exe}`);
+  let rel;
+  try {
+    rel = await httpsGetJson('https://api.github.com/repos/sfumato-ai/seppia/releases/latest');
+  } catch (e) {
+    console.error('Could not check GitHub releases: ' + e.message);
+    process.exitCode = 1;
+    return;
+  }
+  const latest = String(rel.tag_name || '').replace(/^v/, '');
+  if (!latest) { console.error('Release has no tag.'); process.exitCode = 1; return; }
+  const variant = detectCudaVariant();
+  console.log(`Latest release: v${latest} · CUDA variant: ${variant} (override: SEPPIA_CUDA env, config cudaVariant)`);
+  if (installed && versionAtLeast(installed, latest)) {
+    console.log(green('Already up to date.'));
+    return;
+  }
+  const osPart = IS_WIN ? 'windows' : 'linux';
+  const ext = IS_WIN ? 'zip' : 'tar.gz';
+  const assets = Array.isArray(rel.assets) ? rel.assets : [];
+  const find = (name) => assets.find((a) => a && a.name === name);
+  // Variant first; the unsuffixed legacy archive aliases cu128.
+  const asset = find(`seppia-${osPart}-x86_64-${variant}.${ext}`)
+    || (variant === 'cu134' ? undefined : find(`seppia-${osPart}-x86_64.${ext}`));
+  if (!asset || !asset.browser_download_url) {
+    console.error(`No ${variant} asset for ${osPart} in v${latest}.`);
+    process.exitCode = 1;
+    return;
+  }
+  if (await probeServer()) {
+    console.error(yellow(`A server is running on port ${config.port} — refusing to replace a binary in use.`));
+    console.error(yellow('Stop it first (`seppi stop`), then re-run `seppi update`.'));
+    process.exitCode = 1;
+    return;
+  }
+  if (!yes && isTTY) {
+    const go = await pick(`Update seppia ${installed || '?'} → ${latest}?`, [
+      { label: 'Download & install', value: 'go' },
+      { label: 'Cancel', value: 'no' },
+    ], { current: 'go' });
+    if (go !== 'go') return;
+  }
+  if (!yes && !isTTY) {
+    console.error('Non-interactive: re-run with -y to download and install.');
+    process.exitCode = 1;
+    return;
+  }
+  const dlDir = path.join(CONFIG_DIR, 'update');
+  fs.mkdirSync(dlDir, { recursive: true });
+  const dest = path.join(dlDir, asset.name);
+  console.log(`Downloading ${asset.name} …`);
+  try {
+    await downloadFile(asset.browser_download_url, dest);
+  } catch (e) {
+    console.error('Download failed: ' + e.message);
+    process.exitCode = 1;
+    return;
+  }
+  // Verify against the release's SHA256SUMS.txt when available.
+  const sums = find('SHA256SUMS.txt');
+  if (sums && sums.browser_download_url) {
+    const text = await downloadText(sums.browser_download_url);
+    const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.split(/\s+/).pop() === asset.name);
+    const expected = line ? line.split(/\s+/)[0].toLowerCase() : '';
+    if (expected) {
+      const actual = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
+      if (actual !== expected) {
+        fs.rmSync(dest, { force: true });
+        console.error('SHA256 mismatch — download discarded.');
+        process.exitCode = 1;
+        return;
+      }
+      console.log(green('SHA256 verified.'));
+    }
+  }
+  // Archives extract a bin/ folder; aim at the install root (parent of bin).
+  const root = path.dirname(path.dirname(exe));
+  if (IS_WIN) {
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      `Expand-Archive -LiteralPath '${dest.replace(/'/g, "''")}' -DestinationPath '${root.replace(/'/g, "''")}' -Force`],
+      { stdio: 'inherit' });
+    if (r.status !== 0) { console.error('Extraction failed.'); process.exitCode = 1; return; }
+  } else {
+    const r = spawnSync('tar', ['-xzf', dest, '-C', root], { stdio: 'inherit' });
+    if (r.status !== 0) { console.error('Extraction failed.'); process.exitCode = 1; return; }
+  }
+  fs.rmSync(dest, { force: true });
+  let now = '?';
+  try {
+    const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+    now = String(r.stdout || '').trim();
+  } catch { /* ignore */ }
+  console.log(green(`Updated to ${now}. Start the server as usual (seppi).`));
+}
+
+// ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
@@ -1628,6 +2242,8 @@ Commands:
   ai          Launch a coding agent without touching the server
   key         Manage the API key
   logs        Show the last lines of the server log
+  update      Update the seppia binary (cu134/cu128 aware; -y to skip the prompt)
+  bench       Offline throughput bench (smoke|short|code|agent|long|all|v3) [model-path]
   version     Print the version (also: -v, --version)
   help        Show this help
 
@@ -1646,6 +2262,8 @@ Options:
   --api-type T    Copilot wire format: chat-completions|responses|messages
   --ctx N|auto|auto:CAP  Context size maximum: server fits free VRAM, never above this
   --model PATH    Override the model path
+  --preset P      models.ini path for multi-model serving (seppia >= 0.8.3)
+  --cuda V        CUDA variant for updates: cu134|cu128 (default: auto-detect)
   --vram-budget S Override VRAM cap (size like 12gb, or auto)
   --lora P[=:SCALE]  Add a LoRA adapter (repeatable; GGUF or Safetensors)
   --lora-dir P    Scan a folder for LoRA adapters
@@ -1692,6 +2310,8 @@ function applyFlags(argv) {
     } else if (a === '--kv-spec') config.quant = `kv=${(argv[++i] || '').trim()}`;
     else if (a === '--kv-host') config.kvHostBudget = (argv[++i] || '').trim();
     else if (a === '--kv-disk') config.kvDisk = (argv[++i] || '').trim();
+    else if (a === '--cuda') config.cudaVariant = String(argv[++i] || '').trim();
+    else if (a === '--preset') config.modelsPreset = expand(argv[++i] || '');
     else if (a === '--reserve') config.thinkingReserve = Number(argv[++i]) || 0;
     else if (a === '--guard') config.thinkingGuard = String(argv[++i] || '').trim();
     else if (a === '--api-type') config.apiType = (argv[++i] || '').trim() || config.apiType;
@@ -1722,17 +2342,15 @@ async function cmdConfig() {
         value: 'vision',
       },
       { label: 'KV cache', description: config.quant || '(profile default)', value: 'kv' },
+      { label: 'API type', description: config.apiType, value: 'apitype' },
       {
-        label: 'Answer reserve',
-        description: config.thinkingReserve > 0 ? `${config.thinkingReserve} tokens` : 'off',
-        value: 'reserve',
+        label: 'Embed host RAM',
+        description: config.embedHost === 'off' ? 'off (--no-embed-host)' : config.embedHost === 'auto' ? 'auto (planner)' : 'on (--embed-host)',
+        value: 'embed',
       },
-      {
-        label: 'Thinking loop guard',
-        description: config.thinkingGuard || 'default (not passed)',
-        value: 'guard',
-      },
-      { label: 'Copilot API type', description: config.apiType, value: 'apitype' },
+      { label: 'Spill mode', description: config.spillMode || 'auto (server default)', value: 'spill' },
+      { label: 'PLE table IO', description: config.pleIo || 'auto (server)', value: 'pleio' },
+      { label: 'PLE cache', description: config.pleCache || 'auto (server)', value: 'plecache' },
       { label: 'API key…', value: 'key' },
       {
         label: 'Stop server when the agent exits',
@@ -1743,16 +2361,18 @@ async function cmdConfig() {
       { label: 'Done', value: '__done__' },
     ], {});
     if (!action || action === '__done__') return;
-    if (action === 'model') await pickModel();
+    if (action === 'model') await pickModelEntry();
     else if (action === 'drafter') await pickDrafter();
     else if (action === 'ctx') await pickCtx();
     else if (action === 'host') await pickHost();
     else if (action === 'port') await pickPort();
     else if (action === 'vision') await pickVision();
     else if (action === 'kv') await pickKv();
-    else if (action === 'reserve') await pickReserve();
-    else if (action === 'guard') await pickGuard();
     else if (action === 'apitype') await pickApiType();
+    else if (action === 'embed') await pickEmbedHost();
+    else if (action === 'spill') await pickSpillMode();
+    else if (action === 'pleio') await pickPleIo();
+    else if (action === 'plecache') await pickPleCache();
     else if (action === 'key') await keyMenu();
     else if (action === 'onexit') { config.killServerOnExit = !config.killServerOnExit; saveConfig(); }
     else if (action === 'advanced') await pickAdvanced();
@@ -1789,6 +2409,81 @@ async function cmdServe() {
   if (outcome === 'timeout') console.log(yellow('No health check within 3 minutes — following the log anyway.'));
   console.log(green(`Serving on http://127.0.0.1:${config.port} — Ctrl-C stops following, not the server.`));
   followLog();
+}
+
+// `seppi bench [suite] [model-path] [extra flags]` — offline throughput bench,
+// mirroring the runner's Run Bench. Engine flags come from the shared builder
+// (warmupEngineArgs), so the bench measures what your serve config does.
+const BENCH_SUITES = ['v3', 'all', 'smoke', 'short', 'code', 'agent', 'long'];
+
+async function cmdBench(argv) {
+  let suite = argv.find((a) => BENCH_SUITES.includes(a));
+  const rest = argv.slice();
+  if (suite) rest.splice(rest.indexOf(suite), 1);
+  let modelPath = expand(config.modelPath || '');
+  // Any token that is an existing path (and not the suite name) overrides the
+  // configured model for this run — position-insensitive.
+  const modelIdx = rest.findIndex((a) => !a.startsWith('-') && !BENCH_SUITES.includes(a) && fs.existsSync(expand(a)));
+  if (modelIdx >= 0) {
+    modelPath = expand(rest[modelIdx]);
+    rest.splice(modelIdx, 1);
+  }
+  argv = rest;
+  if (!fs.existsSync(modelPath)) {
+    const models = listModels();
+    if (!models.length) { console.error('No models found. Add folders via `seppi config`.'); process.exitCode = 1; return; }
+    modelPath = models[0].path;
+    console.log(yellow(`configured model missing — benching ${models[0].label} instead`));
+  }
+  if (!suite) {
+    if (!isTTY) { console.error('Pass a suite: ' + BENCH_SUITES.join('|')); process.exitCode = 1; return; }
+    suite = await pick('Benchmark suite', BENCH_SUITES.map((s) => ({
+      label: s,
+      description: s === 'smoke' ? 'quick sanity run' : s === 'v3' ? 'default suite' : s === 'all' ? 'short + code + agent + long' : undefined,
+      value: s,
+    })), { current: 'smoke' });
+    if (!suite) return;
+  }
+  // Pass anything else through to `seppia bench` (--limit, --runs, --concurrency…).
+  const passthrough = argv.filter((a) => a !== suite && !['--dry-run', '-n', '-y', '--yes'].includes(a));
+  const args = ['bench', ...warmupEngineArgs(modelPath), '--suite', suite, ...passthrough];
+  if (DRY_RUN) {
+    console.log(yellow('dry run — not starting the bench. Command would be:'));
+    console.log(dim('  seppia ' + args.join(' ')));
+    return;
+  }
+  if (await probeServer()) {
+    if (!isTTY) {
+      console.error('A server is running on port ' + config.port + ' — bench loads the model itself and will fight it for VRAM. Stop it first (`seppi stop`).');
+      process.exitCode = 1;
+      return;
+    }
+    const act = await pick('A server is running on port ' + config.port, [
+      { label: 'Stop it and bench', description: 'recommended — the bench needs the VRAM', value: 'stop' },
+      { label: 'Run anyway', description: 'VRAM conflict likely', value: 'go' },
+      { label: 'Cancel', value: 'cancel' },
+    ]);
+    if (!act || act === 'cancel') return;
+    if (act === 'stop') {
+      await stopServer();
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  const exe = findSeppiaExe();
+  if (!exe) { console.error('Could not find the `seppia` executable.'); process.exitCode = 1; return; }
+  console.log(cyan(`Benching ${path.basename(modelPath)} — suite=${suite}. The model must fit in VRAM on its own.`));
+  const code = await new Promise((resolve) => {
+    const child = spawn(exe, args, {
+      stdio: 'inherit',
+      cwd: path.dirname(path.resolve(modelPath)),
+    });
+    child.on('error', () => resolve(1));
+    child.on('exit', (c) => resolve(c ?? 1));
+  });
+  if (code !== 0) {
+    console.log(yellow('bench exited with code ' + code));
+    process.exitCode = code || 1;
+  }
 }
 
 // Print new log lines until Ctrl-C, which only ends the tail.
@@ -1836,7 +2531,7 @@ async function main() {
     return;
   }
 
-  const known = new Set(['start', 'serve', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'help', '--help', '-h', 'version']);
+  const known = new Set(['start', 'serve', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'update', 'bench', 'help', '--help', '-h', 'version']);
   let sub = known.has(cmd) ? cmd : '';
   const rest = sub ? argv.slice(1) : argv;
   const flags = applyFlags(rest);
@@ -1847,6 +2542,8 @@ async function main() {
     case 'help': case '--help': case '-h': showHelp(); return;
     case 'version': console.log('seppi ' + VERSION); return;
     case 'status': return cmdStatus();
+    case 'update': return cmdUpdate(rest);
+    case 'bench': return cmdBench(rest);
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
     case 'config': return cmdConfig();
