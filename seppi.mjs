@@ -1736,6 +1736,10 @@ async function generateModelsPreset() {
   // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
   const kvDiskP = String(config.kvDisk || '').trim();
   if (kvDiskP) lines.push(`kv-disk = ${kvDiskP}`);
+  const vramBP = String(config.vramBudget || '').trim();
+  if (vramBP) lines.push(`vram-budget = ${vramBP}`);
+  const kvHostP = String(config.kvHostBudget || '').trim();
+  if (kvHostP) lines.push(`kv-host-budget = ${kvHostP}`);
   const spillP = String(config.spillMode || '').trim();
   if (spillP) lines.push(`spill-mode = ${spillP}`);
   const draftP = Number(config.draftTokens) || 0;
@@ -1801,6 +1805,10 @@ function syncPresetFromConfig(iniPath) {
   if (String(config.moeHostBudget || '').trim()) lines.push(`moe-host-budget = ${String(config.moeHostBudget).trim()}`);
   const kvd = String(config.kvDisk || '').trim();
   if (kvd) lines.push(`kv-disk = ${kvd}`);
+  const vrb = String(config.vramBudget || '').trim();
+  if (vrb) lines.push(`vram-budget = ${vrb}`);
+  const khb = String(config.kvHostBudget || '').trim();
+  if (khb) lines.push(`kv-host-budget = ${khb}`);
   const sp = String(config.spillMode || '').trim();
   if (sp) lines.push(`spill-mode = ${sp}`);
   const dt = Number(config.draftTokens) || 0;
