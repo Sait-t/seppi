@@ -2237,10 +2237,19 @@ function ensurePresetStore() {
     const raw = JSON.parse(fs.readFileSync(PRESET_FILE, 'utf8'));
     if (Array.isArray(raw.presets)) {
       if (!raw.best) raw.best = null;
+      let changed = false;
       const live = snapshotConfig();
       const kept = raw.presets.filter((p) => !(p.name === 'Current setup' && configsEqual(p.config, live)));
-      if (kept.length !== raw.presets.length) {
-        raw.presets = kept;
+      if (kept.length !== raw.presets.length) { raw.presets = kept; changed = true; }
+      // A fastest record pointing at a since-deleted preset is a ghost —
+      // re-attribute it to a preset with the same config, else drop it.
+      if (raw.best && !raw.presets.some((p) => p.name === raw.best.name)) {
+        const match = raw.presets.find((p) => configsEqual(p.config, raw.best.config));
+        if (match) raw.best.name = match.name;
+        else raw.best = null;
+        changed = true;
+      }
+      if (changed) {
         try { fs.writeFileSync(PRESET_FILE, JSON.stringify(raw, null, 2)); } catch { /* best effort */ }
       }
       return raw;
@@ -2301,9 +2310,13 @@ function benchScore(b) {
 }
 
 // Track the fastest setup ever benched; the presets menu offers it as ⚡.
+// When the benched config matches a saved preset, the record is attributed
+// to that preset — the menu tags the preset instead of showing a ghost
+// "current setup" entry.
 function noteBestBench(store, name, configSnap, bench) {
   if (!bench || benchScore(bench) <= benchScore(store.best && store.best.bench)) return false;
-  store.best = { name, config: configSnap, bench, updatedAt: Date.now() };
+  const match = store.presets.find((p) => configsEqual(p.config, configSnap));
+  store.best = { name: match ? match.name : name, config: configSnap, bench, updatedAt: Date.now() };
   return true;
 }
 
@@ -2423,7 +2436,7 @@ async function cmdPresets() {
       items.push({
         label: `⚡ Fastest — ${store.best.name}`,
         color: 'yellow',
-        description: presetBenchLine(store.best.bench),
+        description: [presetBenchLine(store.best.bench), presetSummary(store.best)].filter(Boolean).join(' · '),
         value: '__best__',
       });
     }
@@ -2614,6 +2627,9 @@ async function cmdPresets() {
     if (act === 'delete') {
       if (await deletePreset(p)) {
         store.presets = store.presets.filter((x) => x.id !== p.id);
+        // A fastest record pointing at this preset is now stale — drop it so
+        // the ghost entry doesn't linger in the menu.
+        if (store.best && store.best.name === p.name) store.best = null;
         if (config.activePreset === p.name) { config.activePreset = ''; saveConfig(); }
         savePresetStore(store);
         console.log(green('Preset deleted.'));
