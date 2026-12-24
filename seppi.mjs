@@ -495,7 +495,7 @@ function calcVramBudget() {
       { encoding: 'utf8', timeout: 5000 });
     const freeMiB = parseInt(String(r.stdout || '').trim().split(/\r?\n/)[0], 10);
     if (!Number.isFinite(freeMiB)) return '';
-    let reserveMiB = 1400;
+    let reserveMiB = 1000;
     const vm = String(config.vision || '').trim().toLowerCase();
     if (vm !== 'off') {
       const qm = /vision=([a-z0-9]+)/i.exec(String(config.quant || ''));
