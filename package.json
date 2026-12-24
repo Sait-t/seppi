@@ -1,6 +1,6 @@
 {
   "name": "seppi",
-  "version": "1.9.3",
+  "version": "1.9.4",
   "description": "Interactive launcher for the local Seppia inference server — pick model, drafter, context, host, and API key, start the server, and hand off to your AI CLI.",
   "type": "module",
   "bin": {

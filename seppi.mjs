@@ -183,6 +183,10 @@ const cyan = (s) => color('36', s);
 const dim = (s) => color('2', s);
 const green = (s) => color('32', s);
 const yellow = (s) => color('33', s);
+const red = (s) => color('31', s);
+const magenta = (s) => color('35', s);
+// Per-item label colors for pick() entries (it.color).
+const ITEM_COLORS = { green, yellow, cyan, red, magenta };
 
 function clearLine() { if (isTTY) process.stdout.write('\r\x1b[2K'); }
 
@@ -254,14 +258,28 @@ async function pick(title, items, opts = {}) {
     return Math.max(1, Math.ceil(w / (process.stdout.columns || 80)));
   };
 
+  // Viewport scroll: only the items that fit on screen are drawn; ↑/↓ move
+  // through the rest, so the top and bottom of long menus stay reachable.
+  let top = 0;
   const render = () => {
     if (drawableRows) process.stdout.write(`\x1b[${drawableRows}F`);
     const shown = shownItems();
     cursor = Math.max(0, Math.min(cursor, Math.max(0, shown.length - 1)));
+    const termRows = process.stdout.rows || 24;
+    const avail = Math.max(1, termRows - 2 - (opts.footer ? 1 : 0)); // title + margin
+    let cap = avail;
+    if (top > 0) cap -= 1;                    // "▲ more above" indicator row
+    if (shown.length > top + cap) cap -= 1;  // "▼ more below" indicator row
+    cap = Math.max(1, cap);
+    if (cursor < top) top = cursor;
+    if (cursor >= top + cap) top = cursor - cap + 1;
+    top = Math.max(0, Math.min(top, Math.max(0, shown.length - 1)));
     const lines = [];
     lines.push(cyan(title) + (filter ? dim(`  (filter: ${filter})`) : dim('  type to filter, ↑/↓ move, Tab/Enter pick')));
     if (!shown.length) lines.push(dim('  no matches — press Esc to clear the filter'));
-    shown.forEach((it, r) => {
+    if (top > 0) lines.push(dim(`  ▲ ${top} more above`));
+    for (let r = top; r < Math.min(shown.length, top + cap); r++) {
+      const it = shown[r];
       const disabled = it.enabled === false;
       const active = r === cursor;
       let mark;
@@ -269,9 +287,12 @@ async function pick(title, items, opts = {}) {
       else mark = active ? green('❯ ') : '  ';
       const check = it.value === current && !disabled ? yellow(' ●') : '';
       const desc = it.description ? (disabled ? dim(`  not installed`) : dim(`  ${it.description}`)) : '';
-      const label = disabled ? dim(it.label) : it.label;
+      const cf = ITEM_COLORS[it.color];
+      const label = disabled ? dim(it.label) : (cf ? cf(it.label) : it.label);
       lines.push(`${mark}${label}${desc}${check}`);
-    });
+    }
+    const belowCount = shown.length - top - cap;
+    if (belowCount > 0) lines.push(dim(`  ▼ ${belowCount} more below`));
     if (opts.footer) lines.push(dim(`  ${opts.footer}`));
     // Erase from the block start down (wrapped rows included), then redraw.
     const rows = lines.reduce((n, l) => n + screenRows(l), 0);
@@ -522,6 +543,18 @@ function probeServer(timeoutMs = 1500) {
     req.on('error', () => resolve(false));
     req.on('timeout', () => { req.destroy(); resolve(false); });
   });
+}
+
+// A single failed probe can be a busy machine rather than a dead server —
+// retry a few times before concluding "down". Used wherever one verdict
+// decides whether to start a second server (the watch loop keeps its fast
+// single probe and polls every cycle).
+async function probeServerRetry(attempts = 3, timeoutMs = 1000) {
+  for (let i = 0; i < attempts; i++) {
+    if (await probeServer(timeoutMs)) return true;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
 }
 
 // Tower quant lives in the vision setting, not the global quant spec; older
@@ -825,7 +858,7 @@ function killSeppiaProcesses(pids) {
 }
 
 async function startServer() {
-  if (!DRY_RUN && await probeServer()) {
+  if (!DRY_RUN && await probeServerRetry()) {
     console.log(yellow('A server is already answering on port ' + config.port + ' — adopting it.'));
     await showVisionState();
     return true;
@@ -859,7 +892,7 @@ async function startServer() {
   if (strays.length) {
     if (isTTY) {
       const act = await pick('A seppia process is already running', [
-        { label: 'Stop it and start fresh', description: `PID ${strays.join(', ')} — holding model RAM`, value: 'kill' },
+        { label: 'Stop it and start fresh', description: `PID ${strays.join(', ')} — not answering on port ${config.port}`, value: 'kill' },
         { label: 'Start anyway', description: 'the old process may be idle; risk: not enough free RAM', value: 'go' },
         { label: 'Cancel', value: 'cancel' },
       ], { current: 'kill' });
@@ -2245,14 +2278,19 @@ function presetSummary(p) {
   return parts.join(' · ');
 }
 
-// Bench record → display string ('' when never benched).
+// Bench record → display string ('' when never benched): average plus the
+// decode/prefill speeds, so the menu shows all three at a glance.
 function presetBenchLine(b) {
   if (!b) return '';
-  const nums = [];
-  if (b.decodeTokS > 0) nums.push(`${b.decodeTokS.toFixed(1)} tok/s decode`);
-  if (b.prefillTokS > 0) nums.push(`${b.prefillTokS.toFixed(1)} tok/s prefill`);
+  const d = b.decodeTokS || 0;
+  const p = b.prefillTokS || 0;
+  const avg = d > 0 && p > 0 ? (d + p) / 2 : (d || p);
+  const parts = [];
+  if (avg > 0) parts.push(`avg ${avg.toFixed(1)} tok/s`);
+  if (d > 0) parts.push(`dec ${d.toFixed(1)}`);
+  if (p > 0) parts.push(`pre ${p.toFixed(1)}`);
   const when = b.at ? new Date(b.at).toISOString().slice(0, 10) : '';
-  const head = `${b.suite ? b.suite + ': ' : ''}${nums.join(', ') || 'ran'}`;
+  const head = `${b.suite ? b.suite + ': ' : ''}${parts.join(' · ') || 'ran'}`;
   return when ? `${head} (${when})` : head;
 }
 
@@ -2376,37 +2414,53 @@ async function cmdPresets() {
   }
   for (;;) {
     const store = ensurePresetStore();
-    const items = [];
-    if (store.best) {
+    const activeId = (store.presets.find((p) => p.name === config.activePreset) || {}).id;
+    const items = [{ label: 'Done', value: '__done__' }];
+    // The fastest record gets its own entry only when it isn't one of the
+    // saved presets (otherwise that preset is tagged yellow below).
+    if (store.best && !store.presets.some((p) => p.name === store.best.name)) {
       items.push({
-        label: `Fastest — ${store.best.name}`,
-        description: `${presetBenchLine(store.best.bench)} · ${presetSummary(store.best)}`,
+        label: `⚡ Fastest — ${store.best.name}`,
+        color: 'yellow',
+        description: presetBenchLine(store.best.bench),
         value: '__best__',
       });
     }
-    for (const p of store.presets) {
+    store.presets.forEach((p, i) => {
+      const isCurrent = p.name === config.activePreset;
+      const isFastest = store.best && store.best.name === p.name;
       items.push({
-        label: p.name + (p.name === config.activePreset ? ' ●' : ''),
-        description: [presetSummary(p), presetBenchLine(p.bench)].filter(Boolean).join(' · '),
+        label: `${i + 1}) ${p.name}`,
+        color: isCurrent ? 'green' : isFastest ? 'yellow' : undefined,
+        description: [
+          isCurrent ? 'current' : '',
+          isFastest ? '⚡ fastest' : '',
+          presetBenchLine(p.bench),
+          presetSummary(p),
+        ].filter(Boolean).join(' · '),
         value: p.id,
       });
-    }
+    });
     items.push({ label: 'Save current setup…', description: 'snapshot the live config as a preset', value: '__save__' });
     items.push({ label: 'Bench current setup…', description: 'throughput run, saved next to a preset', value: '__bench__' });
-    items.push({ label: 'Done', value: '__done__' });
-    const choice = await pick('Config presets', items, {
-      footer: 'F2 renames the highlighted preset',
-      f2: async (item) => {
-        if (!item.value || String(item.value).startsWith('__')) return;
-        const p = store.presets.find((x) => x.id === item.value);
-        if (!p) return;
-        if (await renamePreset(p)) {
-          savePresetStore(store);
-          item.label = p.name + (p.name === config.activePreset ? ' ●' : '');
-          console.log(green(`Renamed to "${p.name}".`));
-        }
+    const choice = await pick(
+      `Config presets${config.activePreset ? ` · current: ${config.activePreset}` : ''}`,
+      items,
+      {
+        current: activeId,
+        footer: 'F2 renames the highlighted preset',
+        f2: async (item) => {
+          if (!item.value || String(item.value).startsWith('__')) return;
+          const p = store.presets.find((x) => x.id === item.value);
+          if (!p) return;
+          if (await renamePreset(p)) {
+            savePresetStore(store);
+            item.label = `${store.presets.indexOf(p) + 1}) ${p.name}`;
+            console.log(green(`Renamed to "${p.name}".`));
+          }
+        },
       },
-    });
+    );
     if (!choice || choice === '__done__') return;
     if (choice === '__save__') {
       const name = await promptText('Preset name:', `Preset ${store.presets.length + 1}`,
@@ -3209,7 +3263,7 @@ async function main() {
   }
 
   // --- default flow -------------------------------------------------------
-  if (!DRY_RUN && await probeServer()) {
+  if (!DRY_RUN && await probeServerRetry()) {
     return serverControlMenu(quiet);
   }
 
