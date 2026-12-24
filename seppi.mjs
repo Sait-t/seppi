@@ -705,6 +705,7 @@ async function startServer() {
   }
   const presetPath = expand(String(config.modelsPreset || '').trim());
   const presetMode = !!(presetPath && fs.existsSync(presetPath) && serverSupports('0.8.3'));
+  if (presetMode) syncPresetFromConfig(presetPath);
   let modelPath = '';
   if (!presetMode) {
     const models = listModels();
@@ -1767,6 +1768,59 @@ async function generateModelsPreset() {
   saveConfig();
   console.log(green(`Wrote ${p} (${chosen.length} model${chosen.length === 1 ? '' : 's'}) — seppi now launches with --models-preset.`));
   console.log(dim(`Per-model tuning: edit the INI, or restart the server after changes. Max loaded: config → Advanced → Max loaded models.`));
+}
+
+// Rewrites the preset's [*] section from the current config, preserving model
+// sections and load-on-startup. Without this, config edits (vision fallbacks,
+// PLE/MoE menu changes) never reach a preset-launched server — the stale INI
+// silently wins and retries become no-ops.
+function syncPresetFromConfig(iniPath) {
+  let raw = '';
+  try { raw = fs.readFileSync(iniPath, 'utf8'); } catch { return; }
+  const sections = [];
+  let cur = null;
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (m) { cur = { name: m[1], lines: [] }; sections.push(cur); }
+    else if (cur) cur.lines.push(line);
+  }
+  const star = sections.find((s) => s.name === '*');
+  if (!star) return;
+  const losLine = star.lines.find((l) => /^\s*load-on-startup\s*=/.test(l)) || '';
+  const los = losLine.split('=')[1] ? losLine.split('=')[1].trim() : '';
+  const lines = [];
+  if (los) lines.push(`load-on-startup = ${los}`);
+  lines.push(`ctx = ${ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize)}`);
+  if (config.drafter && config.drafter !== 'none') lines.push(`drafter = ${config.drafter}`);
+  if (config.quant) lines.push(`quant = ${config.quant}`);
+  const eh = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
+  if (eh === 'on') lines.push('embed-host = on');
+  else if (eh === 'off') lines.push('embed-host = off');
+  if (String(config.pleIo || '').trim()) lines.push(`ple-io = ${String(config.pleIo).trim()}`);
+  if (String(config.pleCache || '').trim()) lines.push(`ple-cache = ${String(config.pleCache).trim()}`);
+  if (String(config.moeHostBudget || '').trim()) lines.push(`moe-host-budget = ${String(config.moeHostBudget).trim()}`);
+  const kvd = String(config.kvDisk || '').trim();
+  if (kvd) lines.push(`kv-disk = ${kvd}`);
+  const sp = String(config.spillMode || '').trim();
+  if (sp) lines.push(`spill-mode = ${sp}`);
+  const dt = Number(config.draftTokens) || 0;
+  if (dt > 0) lines.push(`draft-tokens = ${dt}`);
+  const mc = String(config.minConfidence || '').trim();
+  if (mc) lines.push(`min-confidence = ${mc}`);
+  const pc = Number(config.prefillChunk) || 0;
+  if (pc > 0) lines.push(`prefill-chunk = ${pc}`);
+  const vm = String(config.vision || '').trim();
+  if (vm) lines.push(`vision = ${vm}`);
+  const vp = expand(String(config.visionPath || '').trim());
+  if (vp && vm !== 'off') lines.push(`vision-path = ${vp}`);
+  star.lines = lines;
+  const out = ['version = 1', ''];
+  for (const s of sections) {
+    out.push(`[${s.name}]`);
+    out.push(...s.lines);
+    out.push('');
+  }
+  fs.writeFileSync(iniPath, out.join('\r\n'));
 }
 
 async function pickPreset() {
