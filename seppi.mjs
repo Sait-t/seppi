@@ -1123,8 +1123,24 @@ async function handleHostPin() {
 // (it needs ~1 GiB peak above the KV cache). The weights-only form the VS
 // Code runner uses makes no such reservation, so offer the forms that fit.
 let visionVramRetried = false;
+let visionAutoTried = false;
 
 async function handleVisionVram(m) {
+  // First shortfall: silently retry once with vision=auto (this run only —
+  // saved config untouched). Background GPU apps (browsers, shells, RGB
+  // software) can eat the ~1 GiB dynamic mode reserves; making the user pick
+  // from a menu every launch is the annoyance this removes.
+  if (!visionAutoTried) {
+    visionAutoTried = true;
+    console.log(yellow(`Vision mode "${m[1]}" needs ${m[2]} MiB of VRAM headroom; only ${m[3]} MiB was free — retrying once with vision auto (server picks what fits; your saved setting is unchanged).`));
+    const prevVision = config.vision;
+    config.vision = 'auto';
+    await stopServer();
+    await new Promise((r) => setTimeout(r, 2500));
+    await startServer();
+    config.vision = prevVision;
+    return true;
+  }
   console.log(yellow(`Vision mode "${m[1]}" needs ${m[2]} MiB of VRAM headroom; only ${m[3]} MiB was free.`));
   console.log(yellow('The auto-fitted KV cache usually eats exactly that headroom.'));
   if (!isTTY) {
