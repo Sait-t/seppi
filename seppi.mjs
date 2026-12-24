@@ -135,6 +135,8 @@ const DEFAULTS = {
   apiKeyPath: path.join(CONFIG_DIR, 'api.key'),
   lastCli: 'copilot',
   killServerOnExit: true,
+  // Name of the config preset the current setup came from ('' = manual).
+  activePreset: '',
 };
 
 const VISION_MODES = new Set(['', 'auto', 'on', 'off', 'resident', 'dynamic']);
@@ -319,6 +321,14 @@ async function pick(title, items, opts = {}) {
         return;
       }
       if (key.name === 'escape') { filter = ''; cursor = 0; render(); return; }
+      // F2 on the highlighted item (e.g. rename a preset) — the handler gets
+      // the item and a redraw function; the menu keeps running afterwards.
+      if (key.name === 'f2' && typeof opts.f2 === 'function') {
+        const shown = shownItems();
+        const item = shown[cursor];
+        if (item) void Promise.resolve(opts.f2(item, render)).then(render);
+        return;
+      }
       if (key.name === 'backspace') { filter = filter.slice(0, -1); cursor = 0; render(); return; }
       if (str && str.length === 1 && str >= ' ') { filter += str; cursor = 0; render(); }
     };
@@ -1134,7 +1144,14 @@ async function watchStartup() {
 // free VRAM itself) — this is the safety net for a fixed ctx (SEPPIA_CTX env,
 // older server). Offer the largest context that fits (10% headroom, 4K
 // granularity) and restart if asked. Returns true when a restart was initiated.
+// After two failed restarts the menu stops appearing: re-offering the same
+// retry loop is noise, not help.
+let vramShortfallRetries = 0;
 async function handleVramShortfall(m) {
+  if (vramShortfallRetries >= 2) {
+    console.log(yellow('Context still does not fit after retries — lower the context cap in settings or free GPU memory.'));
+    return;
+  }
   const wantTokens = parseInt(m[1], 10);
   const wantMiB = parseFloat(m[2]);
   const haveMiB = parseFloat(m[3]);
@@ -1163,6 +1180,7 @@ async function handleVramShortfall(m) {
   } else if (choice !== 'restart') {
     return;
   }
+  vramShortfallRetries++;
   activeCtx = target; // this process only — the saved preference stays untouched
   await stopServer();
   await new Promise((r) => setTimeout(r, 1500));
@@ -2094,6 +2112,358 @@ async function pickAdvanced() {
 }
 
 // ---------------------------------------------------------------------------
+// Config presets — named snapshots of the engine settings + bench results
+// ---------------------------------------------------------------------------
+// Distinct from the models.ini "model preset" (multi-model serving): a config
+// preset stores the whole launch setup (model, drafter, ctx, vision, MoE/PLE
+// tuning…) so setups can be switched quickly, benched, and compared.
+
+const PRESET_FILE = path.join(CONFIG_DIR, 'presets.json');
+
+const PRESET_KEYS = [
+  'modelPath', 'drafter', 'drafterPath', 'contextSize', 'quant',
+  'vision', 'visionPath', 'visionQuant', 'embedHost',
+  'kvHostBudget', 'kvDisk', 'prefillChunk', 'warmup',
+  'spillMode', 'moeHostBudget', 'draftTokens', 'minConfidence',
+  'pleIo', 'pleCache', 'kvGrow', 'vramBudget',
+  'modelsPreset', 'maxLoadedModels', 'queueTimeoutS',
+  'thinkingReserve', 'thinkingGuard', 'extraArgs', 'host', 'port',
+];
+
+function snapshotConfig() {
+  const snap = {};
+  for (const k of PRESET_KEYS) snap[k] = config[k];
+  return snap;
+}
+
+function applyPresetConfig(snap) {
+  for (const k of PRESET_KEYS) if (k in snap) config[k] = snap[k];
+  saveConfig();
+}
+
+// First call seeds a "Current setup" preset from config.json so the feature
+// has something to show; afterwards the store is whatever the user saved.
+function ensurePresetStore() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PRESET_FILE, 'utf8'));
+    if (Array.isArray(raw.presets)) {
+      if (!raw.best) raw.best = null;
+      return raw;
+    }
+  } catch { /* missing or corrupt */ }
+  const fresh = { presets: [], best: null };
+  if (!fs.existsSync(PRESET_FILE)) {
+    fresh.presets.push({
+      id: crypto.randomBytes(4).toString('hex'),
+      name: 'Current setup',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      config: snapshotConfig(),
+      bench: null,
+    });
+    try {
+      fs.mkdirSync(CONFIG_DIR, { recursive: true });
+      fs.writeFileSync(PRESET_FILE, JSON.stringify(fresh, null, 2));
+    } catch { /* read-only home — presets stay in memory */ }
+  }
+  return fresh;
+}
+
+function savePresetStore(store) {
+  try {
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(PRESET_FILE, JSON.stringify(store, null, 2));
+  } catch (e) { console.log(yellow('Could not save presets: ' + e.message)); }
+}
+
+function findPresetByName(store, name) {
+  const n = String(name || '').trim().toLowerCase();
+  return store.presets.some((p) => p.name.toLowerCase() === n);
+}
+
+// One line describing what a preset actually changes at startup.
+function presetSummary(p) {
+  const snap = (p && p.config) || {};
+  const model = snap.modelsPreset
+    ? `preset:${path.basename(snap.modelsPreset)}`
+    : (snap.modelPath ? path.basename(path.dirname(expand(snap.modelPath))) : 'no model');
+  const parts = [
+    model,
+    `ctx=${ctxSpec(snap.contextSize || 0)}`,
+    `vision=${snap.vision || 'auto'}`,
+    `drafter=${snap.drafter || 'none'}`,
+  ];
+  if (snap.moeHostBudget) parts.push(`moe=${snap.moeHostBudget}`);
+  if (snap.spillMode) parts.push(`spill=${snap.spillMode}`);
+  if (snap.quant) parts.push(snap.quant);
+  return parts.join(' · ');
+}
+
+// Bench record → display string ('' when never benched).
+function presetBenchLine(b) {
+  if (!b) return '';
+  const nums = [];
+  if (b.decodeTokS > 0) nums.push(`${b.decodeTokS.toFixed(1)} tok/s decode`);
+  if (b.prefillTokS > 0) nums.push(`${b.prefillTokS.toFixed(1)} tok/s prefill`);
+  const when = b.at ? new Date(b.at).toISOString().slice(0, 10) : '';
+  const head = `${b.suite ? b.suite + ': ' : ''}${nums.join(', ') || 'ran'}`;
+  return when ? `${head} (${when})` : head;
+}
+
+function benchScore(b) {
+  if (!b) return -1;
+  return (b.decodeTokS || 0) * 10 + (b.prefillTokS || 0);
+}
+
+// Track the fastest setup ever benched; the presets menu offers it as ⚡.
+function noteBestBench(store, name, configSnap, bench) {
+  if (!bench || benchScore(bench) <= benchScore(store.best && store.best.bench)) return false;
+  store.best = { name, config: configSnap, bench, updatedAt: Date.now() };
+  return true;
+}
+
+// Pull throughput numbers out of a `seppia bench --json` report. The schema
+// isn't contractual, so scan numeric leaves whose key smells like speed.
+function extractBenchMetrics(report) {
+  const found = [];
+  const walk = (node, key) => {
+    if (node && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node)) walk(v, k);
+      return;
+    }
+    if (typeof node === 'number' && key && /tok(en)?[_/\-]?s|tps|throughput|speed/i.test(key)) {
+      found.push([key, node]);
+    }
+  };
+  walk(report, '');
+  const pick = (re) => {
+    const hit = found.find(([k]) => re.test(k));
+    return hit ? hit[1] : 0;
+  };
+  return {
+    decodeTokS: pick(/decode|gen(?!uine)|output|completion/i) || pick(/tok(en)?[_/\-]?s|tps|throughput/i),
+    prefillTokS: pick(/prefill|prompt|input/i),
+  };
+}
+
+async function renamePreset(p) {
+  const name = await promptText('Preset name:', p.name, (x) => x.trim() ? null : 'name required');
+  if (!name) return false;
+  p.name = name.trim();
+  p.updatedAt = Date.now();
+  return true;
+}
+
+async function deletePreset(p) {
+  const ok = await pick(`Delete preset "${p.name}"?`, [
+    { label: 'Delete', value: 'yes' },
+    { label: 'Keep', value: 'no' },
+  ], { current: 'no' });
+  return ok === 'yes';
+}
+
+// Bench a preset without disturbing the saved config: apply → bench → restore.
+async function benchPreset(p) {
+  const saved = snapshotConfig();
+  const savedActive = config.activePreset;
+  applyPresetConfig(p.config);
+  config.activePreset = p.name;
+  try {
+    const res = await cmdBench([], { capture: true });
+    if (res && res.bench) {
+      p.bench = res.bench;
+      p.updatedAt = Date.now();
+      console.log(green(`Preset benched — ${presetBenchLine(res.bench)}`));
+      return res.bench;
+    }
+    console.log(yellow('No bench result captured.'));
+    return null;
+  } finally {
+    applyPresetConfig(saved);
+    config.activePreset = savedActive;
+    saveConfig();
+  }
+}
+
+// Bench the *current* config and file the result under a preset + the best.
+async function benchCurrentSetup() {
+  const res = await cmdBench([], { capture: true });
+  if (!res || !res.bench) {
+    console.log(yellow('No bench result captured.'));
+    return;
+  }
+  console.log(green(`Bench done — ${presetBenchLine(res.bench)}`));
+  const store = ensurePresetStore();
+  const items = store.presets.map((p) => ({
+    label: p.name + (p.name === config.activePreset ? ' (current)' : ''),
+    description: presetSummary(p),
+    value: p.id,
+  }));
+  items.push({ label: '(fastest record only)', description: 'no preset keeps the result', value: '' });
+  const activeId = (store.presets.find((p) => p.name === config.activePreset) || {}).id;
+  const v = await pick('Save this result to…', items, { current: activeId });
+  let destName = 'current setup';
+  if (v) {
+    const p = store.presets.find((x) => x.id === v);
+    if (p) { p.bench = res.bench; p.updatedAt = Date.now(); destName = p.name; }
+  }
+  if (noteBestBench(store, destName, snapshotConfig(), res.bench)) {
+    console.log(green(`New fastest setup recorded (${destName}).`));
+  }
+  savePresetStore(store);
+}
+
+async function cmdPresets() {
+  if (!isTTY) {
+    // Non-interactive: just list what's stored (menus need a terminal).
+    const store = ensurePresetStore();
+    const rows = [];
+    if (store.best) rows.push({ name: `Fastest — ${store.best.name}`, p: store.best, bench: store.best.bench });
+    for (const p of store.presets) rows.push({ name: p.name, p, bench: p.bench });
+    for (const r of rows) {
+      console.log(`${r.name} — ${presetSummary(r.p)}${r.bench ? ' — ' + presetBenchLine(r.bench) : ''}`);
+    }
+    if (!rows.length) console.log('(no presets yet)');
+    return;
+  }
+  for (;;) {
+    const store = ensurePresetStore();
+    const items = [];
+    if (store.best) {
+      items.push({
+        label: `Fastest — ${store.best.name}`,
+        description: `${presetBenchLine(store.best.bench)} · ${presetSummary(store.best)}`,
+        value: '__best__',
+      });
+    }
+    for (const p of store.presets) {
+      items.push({
+        label: p.name + (p.name === config.activePreset ? ' ●' : ''),
+        description: [presetSummary(p), presetBenchLine(p.bench)].filter(Boolean).join(' · '),
+        value: p.id,
+      });
+    }
+    items.push({ label: 'Save current setup…', description: 'snapshot the live config as a preset', value: '__save__' });
+    items.push({ label: 'Bench current setup…', description: 'throughput run, saved next to a preset', value: '__bench__' });
+    items.push({ label: 'Done', value: '__done__' });
+    const choice = await pick('Config presets', items, {
+      footer: 'F2 renames the highlighted preset',
+      f2: async (item) => {
+        if (!item.value || String(item.value).startsWith('__')) return;
+        const p = store.presets.find((x) => x.id === item.value);
+        if (!p) return;
+        if (await renamePreset(p)) {
+          savePresetStore(store);
+          item.label = p.name + (p.name === config.activePreset ? ' ●' : '');
+          console.log(green(`Renamed to "${p.name}".`));
+        }
+      },
+    });
+    if (!choice || choice === '__done__') return;
+    if (choice === '__save__') {
+      const name = await promptText('Preset name:', `Preset ${store.presets.length + 1}`,
+        (x) => (x.trim() && !findPresetByName(store, x)) ? null : 'name required (must be unique)');
+      if (!name) continue;
+      const p = {
+        id: crypto.randomBytes(4).toString('hex'),
+        name: name.trim(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        config: snapshotConfig(),
+        bench: null,
+      };
+      store.presets.push(p);
+      savePresetStore(store);
+      const benchNow = await pick(`Saved "${p.name}". Bench it now?`, [
+        { label: 'Bench now', description: 'measures throughput, stores the result here', value: 'yes' },
+        { label: 'Later', value: 'no' },
+      ], { current: 'no' });
+      if (benchNow === 'yes') {
+        const b = await benchPreset(p);
+        if (b && noteBestBench(store, p.name, p.config, b)) console.log(green('New fastest setup recorded.'));
+        savePresetStore(store);
+      }
+      continue;
+    }
+    if (choice === '__bench__') { await benchCurrentSetup(); continue; }
+    // A concrete preset (or the fastest record).
+    let p = null;
+    if (choice === '__best__') {
+      p = { id: '__best__', name: store.best.name, config: store.best.config, bench: store.best.bench };
+    } else {
+      p = store.presets.find((x) => x.id === choice);
+    }
+    if (!p) continue;
+    const act = await pick(`Preset "${p.name}"`, [
+      { label: 'Start server with this preset', description: 'applies the config, then starts + watches', value: 'start' },
+      { label: 'Apply only', description: 'copy into the live config, do not start', value: 'apply' },
+      { label: 'Bench this preset', description: p.bench ? `last: ${presetBenchLine(p.bench)}` : 'never benched', value: 'bench' },
+      ...(p.id === '__best__' ? [] : [
+        { label: 'Rename… (or press F2 in the list)', value: 'rename' },
+        { label: 'Update from current config', value: 'update' },
+        { label: 'Delete', value: 'delete' },
+      ]),
+      { label: 'Back', value: '__back__' },
+    ]);
+    if (!act || act === '__back__') continue;
+    if (act === 'start') {
+      applyPresetConfig(p.config);
+      config.activePreset = p.name;
+      saveConfig();
+      const ok = await startServer();
+      if (ok && !DRY_RUN) {
+        let outcome = '';
+        for (let i = 0; i < 3; i++) {
+          outcome = await watchStartup();
+          if (outcome !== 'retry') break;
+        }
+        if (outcome !== 'ready') {
+          console.log(yellow(`Server did not come up (${outcome || 'retries exhausted'}).`));
+          process.exitCode = 1;
+        }
+      }
+      continue;
+    }
+    if (act === 'apply') {
+      applyPresetConfig(p.config);
+      config.activePreset = p.name;
+      saveConfig();
+      console.log(green(`Applied "${p.name}" — next start uses it.`));
+      continue;
+    }
+    if (act === 'bench') {
+      const b = await benchPreset(p);
+      if (b) {
+        if (p.id === '__best__') store.best.bench = b; // refresh the record itself
+        else if (noteBestBench(store, p.name, p.config, b)) console.log(green('New fastest setup recorded.'));
+        savePresetStore(store);
+      }
+      continue;
+    }
+    if (act === 'rename') {
+      if (await renamePreset(p)) { savePresetStore(store); console.log(green('Renamed.')); }
+      continue;
+    }
+    if (act === 'update') {
+      p.config = snapshotConfig();
+      p.updatedAt = Date.now();
+      savePresetStore(store);
+      console.log(green('Preset updated from the current config.'));
+      continue;
+    }
+    if (act === 'delete') {
+      if (await deletePreset(p)) {
+        store.presets = store.presets.filter((x) => x.id !== p.id);
+        if (config.activePreset === p.name) { config.activePreset = ''; saveConfig(); }
+        savePresetStore(store);
+        console.log(green('Preset deleted.'));
+      }
+      continue;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // API key management
 // ---------------------------------------------------------------------------
 
@@ -2442,6 +2812,7 @@ Commands:
   logs        Show the last lines of the server log
   update      Update the seppia binary (cu134/cu128 aware; -y to skip the prompt)
   bench       Offline throughput bench (smoke|short|code|agent|long|all|v3) [model-path]
+  presets     Config presets: save/apply/rename (F2) setups, bench them, see results
   version     Print the version (also: -v, --version)
   help        Show this help
 
@@ -2604,6 +2975,13 @@ async function cmdServe() {
     process.exitCode = 1;
     return;
   }
+  if (outcome === 'retry') {
+    // Three watch/restart cycles without a healthy server — following the log
+    // would just stare at a dead port.
+    console.log(yellow('Server never became healthy after retries — check `seppi logs`.'));
+    process.exitCode = 1;
+    return;
+  }
   if (outcome === 'timeout') console.log(yellow('No health check within 3 minutes — following the log anyway.'));
   console.log(green(`Serving on http://127.0.0.1:${config.port} — Ctrl-C stops following, not the server.`));
   followLog();
@@ -2614,7 +2992,7 @@ async function cmdServe() {
 // (warmupEngineArgs), so the bench measures what your serve config does.
 const BENCH_SUITES = ['v3', 'all', 'smoke', 'short', 'code', 'agent', 'long'];
 
-async function cmdBench(argv) {
+async function cmdBench(argv, opts = {}) {
   let suite = argv.find((a) => BENCH_SUITES.includes(a));
   const rest = argv.slice();
   if (suite) rest.splice(rest.indexOf(suite), 1);
@@ -2629,46 +3007,53 @@ async function cmdBench(argv) {
   argv = rest;
   if (!fs.existsSync(modelPath)) {
     const models = listModels();
-    if (!models.length) { console.error('No models found. Add folders via `seppi config`.'); process.exitCode = 1; return; }
+    if (!models.length) { console.error('No models found. Add folders via `seppi config`.'); process.exitCode = 1; return { code: 1, bench: null }; }
     modelPath = models[0].path;
     console.log(yellow(`configured model missing — benching ${models[0].label} instead`));
   }
   if (!suite) {
-    if (!isTTY) { console.error('Pass a suite: ' + BENCH_SUITES.join('|')); process.exitCode = 1; return; }
+    if (!isTTY) { console.error('Pass a suite: ' + BENCH_SUITES.join('|')); process.exitCode = 1; return { code: 1, bench: null }; }
     suite = await pick('Benchmark suite', BENCH_SUITES.map((s) => ({
       label: s,
       description: s === 'smoke' ? 'quick sanity run' : s === 'v3' ? 'default suite' : s === 'all' ? 'short + code + agent + long' : undefined,
       value: s,
     })), { current: 'smoke' });
-    if (!suite) return;
+    if (!suite) return { code: 0, bench: null };
   }
   // Pass anything else through to `seppia bench` (--limit, --runs, --concurrency…).
   const passthrough = argv.filter((a) => a !== suite && !['--dry-run', '-n', '-y', '--yes'].includes(a));
   const args = ['bench', ...warmupEngineArgs(modelPath), '--suite', suite, ...passthrough];
+  // Capture mode (preset benching): ask seppia for a machine-readable report
+  // so the result can be stored next to the preset.
+  let jsonFile = '';
+  if (opts.capture) {
+    jsonFile = path.join(CONFIG_DIR, `bench-${Date.now()}.json`);
+    args.push('--json', jsonFile);
+  }
   if (DRY_RUN) {
     console.log(yellow('dry run — not starting the bench. Command would be:'));
     console.log(dim('  seppia ' + args.join(' ')));
-    return;
+    return { code: 0, bench: null };
   }
   if (await probeServer()) {
     if (!isTTY) {
       console.error('A server is running on port ' + config.port + ' — bench loads the model itself and will fight it for VRAM. Stop it first (`seppi stop`).');
       process.exitCode = 1;
-      return;
+      return { code: 1, bench: null };
     }
     const act = await pick('A server is running on port ' + config.port, [
       { label: 'Stop it and bench', description: 'recommended — the bench needs the VRAM', value: 'stop' },
       { label: 'Run anyway', description: 'VRAM conflict likely', value: 'go' },
       { label: 'Cancel', value: 'cancel' },
     ]);
-    if (!act || act === 'cancel') return;
+    if (!act || act === 'cancel') return { code: 0, bench: null };
     if (act === 'stop') {
       await stopServer();
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
   const exe = findSeppiaExe();
-  if (!exe) { console.error('Could not find the `seppia` executable.'); process.exitCode = 1; return; }
+  if (!exe) { console.error('Could not find the `seppia` executable.'); process.exitCode = 1; return { code: 1, bench: null }; }
   console.log(cyan(`Benching ${path.basename(modelPath)} — suite=${suite}. The model must fit in VRAM on its own.`));
   const code = await new Promise((resolve) => {
     const child = spawn(exe, args, {
@@ -2678,10 +3063,19 @@ async function cmdBench(argv) {
     child.on('error', () => resolve(1));
     child.on('exit', (c) => resolve(c ?? 1));
   });
+  let bench = null;
+  if (jsonFile) {
+    try {
+      const report = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+      bench = { at: Date.now(), suite, ...extractBenchMetrics(report) };
+    } catch { /* report missing or unparseable — the bench still ran */ }
+    try { fs.unlinkSync(jsonFile); } catch { /* ignore */ }
+  }
   if (code !== 0) {
     console.log(yellow('bench exited with code ' + code));
-    process.exitCode = code || 1;
+    if (!opts.capture) process.exitCode = code || 1;
   }
+  return { code, bench };
 }
 
 // Print new log lines until Ctrl-C, which only ends the tail.
@@ -2729,7 +3123,7 @@ async function main() {
     return;
   }
 
-  const known = new Set(['start', 'serve', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'update', 'bench', 'help', '--help', '-h', 'version']);
+  const known = new Set(['start', 'serve', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'update', 'bench', 'presets', 'help', '--help', '-h', 'version']);
   let sub = known.has(cmd) ? cmd : '';
   const rest = sub ? argv.slice(1) : argv;
   const flags = applyFlags(rest);
@@ -2742,6 +3136,7 @@ async function main() {
     case 'status': return cmdStatus();
     case 'update': return cmdUpdate(rest);
     case 'bench': return cmdBench(rest);
+    case 'presets': case 'preset': return cmdPresets();
     case 'stop': return stopServer();
     case 'restart': await stopServer(); await new Promise((r) => setTimeout(r, 1500)); sub = 'start'; break;
     case 'config': return cmdConfig();
@@ -2766,21 +3161,23 @@ async function main() {
 
   if (!yes && isTTY && !sub) {
     // Show the remembered setup and let the user tweak before starting.
-    const models = listModels();
-    const modelName = config.modelPath ? path.basename(path.dirname(expand(config.modelPath))) : (models[0]?.label ?? '(none)');
-    const action = await pick('Ready to start Seppia', [
-      {
-        label: 'Start with current setup',
-        description: `model=${modelName}  drafter=${config.drafter}  ctx-max=${ctxSpec(config.contextSize)}  port=${config.port}  host=${config.host || '(default)'}`,
-        value: 'go',
-      },
-      { label: 'Change settings…', value: 'config' },
-      { label: 'Exit', value: 'quit' },
-    ], {});
-    if (!action || action === 'quit') return;
-    if (action === 'config') {
-      await cmdConfig();
-      return main(); // re-enter after changes
+    for (;;) {
+      const models = listModels();
+      const modelName = config.modelPath ? path.basename(path.dirname(expand(config.modelPath))) : (models[0]?.label ?? '(none)');
+      const action = await pick('Ready to start Seppia', [
+        {
+          label: 'Start with current setup',
+          description: `model=${modelName}  drafter=${config.drafter}  ctx-max=${ctxSpec(config.contextSize)}  port=${config.port}  host=${config.host || '(default)'}`,
+          value: 'go',
+        },
+        { label: 'Bench current setup…', description: 'throughput run; the result is saved next to a preset', value: 'bench' },
+        { label: 'Change settings…', value: 'config' },
+        { label: 'Exit', value: 'quit' },
+      ], {});
+      if (!action || action === 'quit') return;
+      if (action === 'config') { await cmdConfig(); continue; }
+      if (action === 'bench') { await benchCurrentSetup(); continue; }
+      break;
     }
   }
 
@@ -2795,14 +3192,22 @@ async function main() {
   const model = expand(config.modelPath);
   const exe = findSeppiaExe() || 'seppia';
   let warmup = null; // runs in the background; reported after the agent exits
+  let ready = false;
   for (let i = 0; i < 3; i++) {
     const outcome = await watchStartup();
     if (outcome === 'retry') continue;
-    if (outcome === 'ready') { warmup = warmupServer(model, exe); break; }
+    if (outcome === 'ready') { ready = true; warmup = warmupServer(model, exe); break; }
     // Never hand a dead server to the agent: say why and stop.
     if (outcome === 'timeout') {
       console.log(yellow('Server did not come up within 3 minutes — check `seppi logs`.'));
     }
+    process.exitCode = 1;
+    return;
+  }
+  if (!ready) {
+    // Retries exhausted without a healthy server — launching the agent here
+    // would hand it a dead port, so stop instead.
+    console.log(yellow('Server never became healthy — not launching the agent. Check `seppi logs`.'));
     process.exitCode = 1;
     return;
   }

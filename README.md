@@ -64,6 +64,7 @@ vision toggle, and agent detection (`which`-based, plus `~/.local/bin`, `~/.carg
 | `Seppi key` | Copy / regenerate / set the API key, move the key file |
 | `Seppi logs` | Last lines of the server log |
 | `Seppi update` | Update the seppia binary to the latest release (cu134/cu128 aware) |
+| `Seppi presets` | Config presets: save the current setup, apply/rename (F2)/delete, bench a preset and see its result next to it |
 | `Seppi --help` | Help |
 
 Add `--vision=off` (or `--no-vision`) to any command to keep the vision tower out of memory for that run;
@@ -72,6 +73,14 @@ Add `--vision=off` (or `--no-vision`) to any command to keep the vision tower ou
 
 One-off overrides: `Seppi --port 8004 --drafter dflash2`, `Seppi --vision off` (`auto` / `on` / `off` / a path to an
 mmproj file), `Seppi -y` (skip the setup review), `Seppi -q` (don't launch an AI CLI after starting), `Seppi --dry-run` (print the exact command, start nothing).
+
+### Config presets
+
+`Seppi presets` stores named snapshots of the whole launch setup (model, drafter, context, vision, MoE/PLE tuning…)
+in `~/.seppi/presets.json`. Each entry shows a one-line summary and its latest bench result; pick one to start the
+server with it, apply it, re-bench it, rename it (F2), or delete it. The start menu of a plain `Seppi` run also
+offers *Bench current setup…* — the result is saved next to the preset you choose, and the best run ever is kept
+as the ⚡ fastest preset automatically.
 
 ### Server lifetime vs. the agent
 
