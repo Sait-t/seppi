@@ -2440,6 +2440,12 @@ async function cmdPresets() {
       applyPresetConfig(p.config);
       config.activePreset = p.name;
       saveConfig();
+      // A running server would just be adopted as-is — stop it so the preset
+      // config is what actually comes up.
+      if (await probeServer()) {
+        await stopServer();
+        await new Promise((r) => setTimeout(r, 1500));
+      }
       const ok = await startServer();
       if (ok && !DRY_RUN) {
         let outcome = '';
@@ -3197,14 +3203,20 @@ async function main() {
       const action = await pick('Ready to start Seppia', [
         {
           label: 'Start with current setup',
-          description: `model=${modelName}  drafter=${config.drafter}  ctx-max=${ctxSpec(config.contextSize)}  port=${config.port}  host=${config.host || '(default)'}`,
+          description: `preset=${config.activePreset || '(none)'}  model=${modelName}  drafter=${config.drafter}  ctx-max=${ctxSpec(config.contextSize)}  port=${config.port}`,
           value: 'go',
+        },
+        {
+          label: 'Presets…',
+          description: config.activePreset ? `current: ${config.activePreset}` : 'none applied — save / apply / bench setups',
+          value: 'presets',
         },
         { label: 'Bench current setup…', description: 'throughput run; the result is saved next to a preset', value: 'bench' },
         { label: 'Change settings…', value: 'config' },
         { label: 'Exit', value: 'quit' },
       ], {});
       if (!action || action === 'quit') return;
+      if (action === 'presets') { await cmdPresets(); continue; }
       if (action === 'config') { await cmdConfig(); continue; }
       if (action === 'bench') { await benchCurrentSetup(); continue; }
       break;
@@ -3256,6 +3268,7 @@ async function serverControlMenu(quiet) {
   for (;;) {
     const action = await pick('Server controls', [
       { label: 'Launch coding agent', description: `server stops when the agent exits: ${config.killServerOnExit ? 'yes' : 'no'}`, value: 'cli' },
+      { label: 'Presets…', description: config.activePreset ? `current: ${config.activePreset} — apply to restart the server` : 'save / apply / bench setups', value: 'presets' },
       { label: 'Adjust settings & restart', description: 'change context size, drafter, … and apply to the running server', value: 'adjust' },
       { label: 'Restart server', description: 'stop and start again with current settings', value: 'restart' },
       { label: 'Stop server', description: 'shut it down and exit', value: 'stop' },
@@ -3264,6 +3277,7 @@ async function serverControlMenu(quiet) {
       { label: 'Exit (leave server running)', value: 'exit' },
     ], {});
     if (!action || action === 'exit') return;
+    if (action === 'presets') { await cmdPresets(); continue; }
     if (action === 'cli') {
       if (quiet) return;
       await launchAiCli(); // stops the server on exit when configured
