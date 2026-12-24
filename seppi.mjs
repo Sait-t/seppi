@@ -2247,10 +2247,12 @@ function extractBenchMetrics(report) {
 }
 
 async function renamePreset(p) {
+  const old = p.name;
   const name = await promptText('Preset name:', p.name, (x) => x.trim() ? null : 'name required');
   if (!name) return false;
   p.name = name.trim();
   p.updatedAt = Date.now();
+  if (config.activePreset === old) { config.activePreset = p.name; saveConfig(); }
   return true;
 }
 
