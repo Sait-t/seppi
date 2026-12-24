@@ -98,6 +98,7 @@ const DEFAULTS = {
   // separate on purpose: picking a mode must never discard the weights path.
   vision: '',
   visionPath: '',
+  visionQuant: '',
   vramBudget: '',
   // Host-RAM KV parking budget (--kv-host-budget). '' = off (fast path);
   // 'auto' or a size like '8gb' lets the KV cache exceed VRAM over PCIe.
@@ -485,6 +486,39 @@ function probeServer(timeoutMs = 1500) {
   });
 }
 
+// Tower quant lives in the vision setting, not the global quant spec; older
+// configs kept it as a vision= component of quant, so fall back to that.
+function visionQuantSpec() {
+  const q = String(config.visionQuant || '').trim().toLowerCase();
+  if (q) return q;
+  const m = /vision=([a-z0-9]+)/i.exec(String(config.quant || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+
+// Quant spec as passed to the engine: global spec minus any vision= component,
+// plus the vision-section tower quant.
+function effectiveQuant() {
+  const base = String(config.quant || '')
+    .split(',').filter((p) => !/^vision=/i.test(p.trim())).join(',');
+  const vq = visionQuantSpec();
+  return vq ? (base ? `${base},vision=${vq}` : `vision=${vq}`) : base;
+}
+
+// mmproj weights: explicit setting first, then a scan of the model folder and
+// its parent (the engine only looks next to the model file itself).
+function detectVisionWeights() {
+  const cur = expand(String(config.visionPath || '').trim());
+  if (cur) return cur;
+  const dir = path.dirname(expand(String(config.modelPath || '')));
+  for (const d of [dir, path.dirname(dir)]) {
+    try {
+      const hit = fs.readdirSync(d).find((f) => /^mmproj.*\.(gguf|safetensors)$/i.test(f));
+      if (hit) return path.join(d, hit);
+    } catch { /* unreadable dir */ }
+  }
+  return '';
+}
+
 // Auto VRAM cap: when vramBudget is unset, derive it from currently free VRAM
 // minus reserves — the vision tower peak (mode + quant aware), CUDA context &
 // workspace (~0.9 GiB), and desktop churn (~0.5 GiB). KV auto-fit then fills
@@ -498,8 +532,7 @@ function calcVramBudget() {
     let reserveMiB = 1000;
     const vm = String(config.vision || '').trim().toLowerCase();
     if (vm !== 'off') {
-      const qm = /vision=([a-z0-9]+)/i.exec(String(config.quant || ''));
-      const fmt = (qm ? qm[1] : 'bf16').toLowerCase();
+      const fmt = visionQuantSpec() || 'bf16';
       reserveMiB += ['nvfp4', 'int4', 'w4a8'].includes(fmt) ? 400
         : ['fp8', 'int8', 'mxfp8'].includes(fmt) ? 650
           : 1100;
@@ -633,7 +666,8 @@ function buildArgs(modelPath) {
         if (dp) args.push('--drafter-path', dp);
       }
     }
-    if (config.quant) args.push('--quant', config.quant);
+    const qspec = effectiveQuant();
+    if (qspec) args.push('--quant', qspec);
     args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
     const prefillChunk = Number(config.prefillChunk) || 0;
     if (prefillChunk > 0) args.push('--prefill-chunk', String(prefillChunk));
@@ -644,7 +678,7 @@ function buildArgs(modelPath) {
     if (guard) args.push(`--thinking-loop-guard=${guard}`);
     const visionMode = String(config.vision || '').trim();
     if (visionMode) args.push(`--vision=${visionMode}`);
-    const visionPath = expand(String(config.visionPath || '').trim());
+    const visionPath = detectVisionWeights();
     // The engine rejects --vision-path together with --vision=off.
     if (visionPath && visionMode !== 'off') args.push(`--vision-path=${visionPath}`);
     const embedHost = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
@@ -808,7 +842,8 @@ async function startServer() {
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
   const shownCtx = ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize);
-  const visionShown = [config.vision || 'auto', config.visionPath ? path.basename(config.visionPath) : null].filter(Boolean).join(' + ');
+  const visW = detectVisionWeights();
+  const visionShown = [config.vision || 'auto', visW ? path.basename(visW) : null].filter(Boolean).join(' + ');
   const shownModel = presetMode ? `preset:${path.basename(presetPath)}` : path.basename(modelPath);
   console.log(cyan(`Starting seppia: model=${shownModel} drafter=${presetMode ? '(preset)' : config.drafter} ctx-max=${presetMode ? '(preset)' : shownCtx} vision=${visionShown} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
@@ -936,13 +971,14 @@ function warmupEngineArgs(modelPath) {
       if (dp) args.push('--drafter-path', dp);
     }
   }
-  if (config.quant) args.push('--quant', config.quant);
+  const qspec = effectiveQuant();
+  if (qspec) args.push('--quant', qspec);
   args.push('--ctx', ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize));
   const prefillChunk = Number(config.prefillChunk) || 0;
   if (prefillChunk > 0) args.push('--prefill-chunk', String(prefillChunk));
   const visionMode = String(config.vision || '').trim();
   if (visionMode) args.push(`--vision=${visionMode}`);
-  const visionPath = expand(String(config.visionPath || '').trim());
+  const visionPath = detectVisionWeights();
   // The engine rejects --vision-path together with --vision=off.
   if (visionPath && visionMode !== 'off') args.push(`--vision-path=${visionPath}`);
   const embedHost = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
@@ -1566,6 +1602,20 @@ async function pickVision() {
   if (mode === undefined) return;
   config.vision = mode;
   saveConfig();
+  // Tower quant lives here (vision section), not in the global quant spec.
+  const vq = await pick('Vision tower quant', [
+    { label: 'auto (engine default)', description: "don't pin a tower format", value: '' },
+    { label: 'fp8', description: 'halves tower VRAM vs bf16 (~500 MiB peak)', value: 'fp8' },
+    { label: 'int8', description: 'same size as fp8, different precision', value: 'int8' },
+    { label: 'mxfp8', description: 'microscaling fp8', value: 'mxfp8' },
+    { label: 'nvfp4', description: 'smallest tower (~250 MiB), quality cost', value: 'nvfp4' },
+    { label: 'int4', description: '4-bit tower weights', value: 'int4' },
+    { label: 'w4a8', description: '4-bit weights / 8-bit activations', value: 'w4a8' },
+    { label: 'bf16', description: 'full-precision tower (~1 GiB peak)', value: 'bf16' },
+  ], { current: String(config.visionQuant || '') });
+  if (vq === undefined) { saveConfig(); return; }
+  config.visionQuant = vq;
+  saveConfig();
   // Weights are a separate setting: picking a mode above must never wipe them.
   const cur = String(config.visionPath || '');
   const act = await pick('Vision weights (mmproj)', [
@@ -1781,7 +1831,8 @@ async function generateModelsPreset() {
   if (los) lines.push(`load-on-startup = ${los}`);
   lines.push(`ctx = ${ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize)}`);
   if (config.drafter && config.drafter !== 'none') lines.push(`drafter = ${config.drafter}`);
-  if (config.quant) lines.push(`quant = ${config.quant}`);
+  const qspec = effectiveQuant();
+  if (qspec) lines.push(`quant = ${qspec}`);
   const ehPreset = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
   if (ehPreset === 'on') lines.push('embed-host = on');
   else if (ehPreset === 'off') lines.push('embed-host = off');
@@ -1806,7 +1857,7 @@ async function generateModelsPreset() {
   if (chunkP > 0) lines.push(`prefill-chunk = ${chunkP}`);
   const visionMode = String(config.vision || '').trim();
   if (visionMode) lines.push(`vision = ${visionMode}`);
-  const visionPath = expand(String(config.visionPath || '').trim());
+  const visionPath = detectVisionWeights();
   if (visionPath && visionMode !== 'off') lines.push(`vision-path = ${visionPath}`);
   lines.push('');
   for (const m of chosen) {
@@ -1852,7 +1903,8 @@ function syncPresetFromConfig(iniPath) {
   if (los) lines.push(`load-on-startup = ${los}`);
   lines.push(`ctx = ${ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize)}`);
   if (config.drafter && config.drafter !== 'none') lines.push(`drafter = ${config.drafter}`);
-  if (config.quant) lines.push(`quant = ${config.quant}`);
+  const qspec = effectiveQuant();
+  if (qspec) lines.push(`quant = ${qspec}`);
   const eh = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
   if (eh === 'on') lines.push('embed-host = on');
   else if (eh === 'off') lines.push('embed-host = off');
