@@ -485,6 +485,30 @@ function probeServer(timeoutMs = 1500) {
   });
 }
 
+// Auto VRAM cap: when vramBudget is unset, derive it from currently free VRAM
+// minus reserves — the vision tower peak (mode + quant aware), CUDA context &
+// workspace (~0.9 GiB), and desktop churn (~0.5 GiB). KV auto-fit then fills
+// up to the cap while the vision tower's share is guaranteed reserved.
+function calcVramBudget() {
+  try {
+    const r = spawnSync('nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'],
+      { encoding: 'utf8', timeout: 5000 });
+    const freeMiB = parseInt(String(r.stdout || '').trim().split(/\r?\n/)[0], 10);
+    if (!Number.isFinite(freeMiB)) return '';
+    let reserveMiB = 1400;
+    const vm = String(config.vision || '').trim().toLowerCase();
+    if (vm !== 'off') {
+      const qm = /vision=([a-z0-9]+)/i.exec(String(config.quant || ''));
+      const fmt = (qm ? qm[1] : 'bf16').toLowerCase();
+      reserveMiB += ['nvfp4', 'int4', 'w4a8'].includes(fmt) ? 400
+        : ['fp8', 'int8', 'mxfp8'].includes(fmt) ? 650
+          : 1100;
+    }
+    const gb = Math.floor(((freeMiB - reserveMiB) / 1024) * 10) / 10;
+    return gb >= 12 ? `${gb}gb` : '';
+  } catch { return ''; }
+}
+
 // /v1/stats behind the API key — used to report the real vision state after
 // ready (the server decides at load time whether the tower fits).
 async function fetchStats(timeoutMs = 2500) {
@@ -626,7 +650,8 @@ function buildArgs(modelPath) {
     const embedHost = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
     if (embedHost === 'on') args.push('--embed-host');
     else if (embedHost === 'off') args.push('--no-embed-host');
-    if (config.vramBudget) args.push('--vram-budget', config.vramBudget);
+    const vramB = String(config.vramBudget || '').trim() || calcVramBudget();
+    if (vramB) args.push('--vram-budget', vramB);
     if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
     if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
     if (config.kvGrow === false) args.push('--no-kv-grow');
@@ -1767,7 +1792,7 @@ async function generateModelsPreset() {
   // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
   const kvDiskP = String(config.kvDisk || '').trim();
   if (kvDiskP) lines.push(`kv-disk = ${kvDiskP}`);
-  const vramBP = String(config.vramBudget || '').trim();
+  const vramBP = String(config.vramBudget || '').trim() || calcVramBudget();
   if (vramBP) lines.push(`vram-budget = ${vramBP}`);
   const kvHostP = String(config.kvHostBudget || '').trim();
   if (kvHostP) lines.push(`kv-host-budget = ${kvHostP}`);
@@ -1836,7 +1861,7 @@ function syncPresetFromConfig(iniPath) {
   if (String(config.moeHostBudget || '').trim()) lines.push(`moe-host-budget = ${String(config.moeHostBudget).trim()}`);
   const kvd = String(config.kvDisk || '').trim();
   if (kvd) lines.push(`kv-disk = ${kvd}`);
-  const vrb = String(config.vramBudget || '').trim();
+  const vrb = String(config.vramBudget || '').trim() || calcVramBudget();
   if (vrb) lines.push(`vram-budget = ${vrb}`);
   const khb = String(config.kvHostBudget || '').trim();
   if (khb) lines.push(`kv-host-budget = ${khb}`);
