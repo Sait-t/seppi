@@ -485,6 +485,35 @@ function probeServer(timeoutMs = 1500) {
   });
 }
 
+// /v1/stats behind the API key — used to report the real vision state after
+// ready (the server decides at load time whether the tower fits).
+async function fetchStats(timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    let headers = {};
+    try {
+      const kp = expand(String(config.apiKeyPath || '').trim());
+      if (kp && fs.existsSync(kp)) {
+        const k = fs.readFileSync(kp, 'utf8').trim();
+        if (k) headers = { Authorization: `Bearer ${k}` };
+      }
+    } catch { /* no key file */ }
+    const req = http.get({ host: '127.0.0.1', port: config.port, path: '/v1/stats', timeout: timeoutMs, headers }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => { try { resolve(JSON.parse(body)); } catch { resolve(null); } });
+    });
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+  });
+}
+
+async function showVisionState() {
+  const st = await fetchStats();
+  if (!st || typeof st.has_vision !== 'boolean') return;
+  if (st.has_vision) console.log(green('vision tower: on (loads on demand).'));
+  else console.log(yellow('vision tower: off this run — not enough VRAM headroom (free ~1 GiB and restart to re-enable).'));
+}
+
 async function waitForReady(timeoutMs = 120000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -701,6 +730,7 @@ function killSeppiaProcesses(pids) {
 async function startServer() {
   if (!DRY_RUN && await probeServer()) {
     console.log(yellow('A server is already answering on port ' + config.port + ' — adopting it.'));
+    await showVisionState();
     return true;
   }
   const presetPath = expand(String(config.modelsPreset || '').trim());
@@ -755,7 +785,7 @@ async function startServer() {
   const shownCtx = ctxSpec(activeCtx > 0 ? activeCtx : config.contextSize);
   const visionShown = [config.vision || 'auto', config.visionPath ? path.basename(config.visionPath) : null].filter(Boolean).join(' + ');
   const shownModel = presetMode ? `preset:${path.basename(presetPath)}` : path.basename(modelPath);
-  console.log(cyan(`Starting seppia: model=${shownModel} drafter=${presetMode ? '(preset)' : config.drafter} ctx-max=${presetMode ? '(preset)' : shownCtx} vision=${presetMode ? '(preset)' : visionShown} port=${config.port} host=${config.host || '(default)'}`));
+  console.log(cyan(`Starting seppia: model=${shownModel} drafter=${presetMode ? '(preset)' : config.drafter} ctx-max=${presetMode ? '(preset)' : shownCtx} vision=${visionShown} port=${config.port} host=${config.host || '(default)'}`));
   console.log(cyan(`             api key: ${keyShown}`));
   console.log(dim(`Server log: ${LOG_FILE}`));
 
@@ -973,6 +1003,7 @@ async function watchStartup() {
   while (Date.now() < deadline) {
     if (await probeServer(1000)) {
       console.log(green(`Server is ready (${Math.round((Date.now() - t0) / 1000)}s).`));
+      await showVisionState();
       return 'ready';
     }
     try {
