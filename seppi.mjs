@@ -469,50 +469,77 @@ function listModels() {
   return models;
 }
 
+// A folder counts as drafter weights when it directly holds one of these.
+function hasDrafterWeights(dir) {
+  for (const f of ['model.safetensors', 'consolidated.safetensors']) {
+    try { if (fs.existsSync(path.join(dir, f))) return true; } catch { /* ignore */ }
+  }
+  return false;
+}
+
 function findDrafterPath(modelPath) {
   // An explicit drafter path (config) always wins.
   const configured = String(config.drafterPath || '').trim();
   if (configured) {
     const p = configured.replace(/^~(?=[\\/]|$)/, os.homedir());
     try {
-      if (fs.existsSync(path.join(path.resolve(p), 'model.safetensors'))) return path.resolve(p);
+      if (hasDrafterWeights(path.resolve(p))) return path.resolve(p);
     } catch { /* ignore */ }
   }
   const dir = fs.existsSync(modelPath) && fs.statSync(modelPath).isDirectory()
     ? modelPath : path.dirname(modelPath);
 
   // Seppia's own conventions: <MODEL>/dflash2 and <MODEL>-DFlash2 next to it.
-  const direct = [
-    path.join(dir, 'dflash2'),
-    `${dir}-DFlash2`,
-    `${dir}-dflash2`,
-  ];
-  for (const c of direct) {
-    try {
-      if (fs.existsSync(path.join(c, 'model.safetensors'))) return c;
-    } catch { /* ignore */ }
+  for (const c of [path.join(dir, 'dflash2'), `${dir}-DFlash2`, `${dir}-dflash2`]) {
+    if (hasDrafterWeights(c)) return c;
   }
 
-  // Otherwise search: walk up at most 3 levels (so a model in a nested folder
-  // can still find a drafter kept beside its root, e.g. Models\Qwen4-35B-A3B-Dflash2),
-  // then any folder whose name mentions the drafter and that holds weights.
-  let cur = dir;
+  // No exact-name match? Any folder whose name mentions dflash and that holds
+  // weights counts, whatever the prefix — a model dir "Swift-X" pairs with a
+  // drafter named "X-Dflash2" just fine. Search breadth-first from the model
+  // dir: its own subfolders first (up to 2 deep, closest match wins), then
+  // each ancestor up to 3 levels, so a drafter nested inside the model folder
+  // or kept beside a nested root is found without exact-name luck.
+  let level = [dir];
+  for (let depth = 0; depth < 2; depth++) {
+    const next = [];
+    for (const cur of level) {
+      let entries;
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.')) continue;
+        const full = path.join(cur, e.name);
+        if (/dflash/i.test(e.name) && hasDrafterWeights(full)) return full;
+        next.push(full);
+      }
+    }
+    level = next;
+    if (!level.length) break;
+  }
+  let cur = path.dirname(dir);
   for (let up = 0; up <= 3; up++) {
     let entries;
     try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { break; }
     for (const e of entries) {
-      if (!e.isDirectory() || e.name.startsWith('.')) continue;
-      if (!/dflash/i.test(e.name)) continue;
-      for (const f of ['model.safetensors', 'consolidated.safetensors']) {
-        try {
-          if (fs.existsSync(path.join(cur, e.name, f))) return path.join(cur, e.name);
-        } catch { /* ignore */ }
-      }
+      if (!e.isDirectory() || e.name.startsWith('.') || !/dflash/i.test(e.name)) continue;
+      const cand = path.join(cur, e.name);
+      if (hasDrafterWeights(cand)) return cand;
     }
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
+
+  // Last resort: nothing dflash-named anywhere. A single direct subfolder of
+  // the model dir holding HF weights (and no .gguf) is almost certainly the
+  // drafter, whatever it's called.
+  try {
+    const subs = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((s) => s.isDirectory() && !s.name.startsWith('.'))
+      .map((s) => path.join(dir, s.name))
+      .filter((s) => hasDrafterWeights(s) && !fs.readdirSync(s).some((f) => /\.gguf$/i.test(f)));
+    if (subs.length === 1) return subs[0];
+  } catch { /* unreadable */ }
   return undefined;
 }
 
