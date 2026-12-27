@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.4';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.5';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -203,6 +203,11 @@ const menuCursors = new Map();
 // so the next pick() erases exactly that region instead of clearing the screen.
 let lastFrameRows = 0;
 
+// Set while a menu is open: async state changes (version probes, warmup
+// completions) call pokeUi() so the frame repaints without a keypress.
+let uiRedraw = null;
+function pokeUi() { if (uiRedraw) uiRedraw(); }
+
 // readline assembles multi-byte escape sequences (Windows can split arrow-key
 // sequences across data events) and delivers one whole key at a time.
 let keypressWired = false;
@@ -309,11 +314,39 @@ async function pick(title, items, opts = {}) {
     lastFrameRows = rows + 2;
   };
 
+  // Warmup ticker: a self-updating footer bar while the entry warmup runs —
+  // menus only redraw on keypress otherwise, so the bar would look frozen.
+  // Removes itself on the first tick after the job finishes.
+  let warmIv = null;
+  if (isTTY && warmupJob) {
+    const prevFooter = opts.footer;
+    const BAR = 20;
+    const tick = () => {
+      if (!warmupJob) {
+        if (warmIv) { clearInterval(warmIv); warmIv = null; }
+        opts.footer = prevFooter;
+        render();
+        return;
+      }
+      const el = (Date.now() - warmupJob.startedAt) / 1000;
+      const pct = Math.min(99, Math.round(100 * (1 - Math.exp(-el / 40))));
+      const filled = Math.round((pct / 100) * BAR);
+      const bar = `warmup ${'█'.repeat(filled)}${'░'.repeat(BAR - filled)} ${String(pct).padStart(3)}% · ${Math.round(el)}s`;
+      opts.footer = prevFooter ? `${prevFooter} · ${bar}` : bar;
+      render();
+    };
+    warmIv = setInterval(tick, 400);
+    tick();
+  }
+
+  uiRedraw = render; // async probe results repaint this frame without a keypress
   return new Promise((resolve) => {
     ensureKeypress();
     process.stdin.setRawMode(true);
     process.stdin.resume();
     const done = (v) => {
+      if (warmIv) clearInterval(warmIv);
+      uiRedraw = null;
       process.stdin.setRawMode(false);
       process.stdin.removeListener('keypress', onKey);
       process.stdin.pause();
@@ -3227,6 +3260,7 @@ function probeEngineVersionAsync() {
     if (err) return;
     const m = String(stdout).match(/(\d+\.\d+(?:\.\d+)?)/);
     if (m && seppiaVersionCache === undefined) seppiaVersionCache = m[1];
+    pokeUi();
   });
 }
 
@@ -3243,8 +3277,9 @@ function refreshLatestRelease() {
           tag: String(rel.tag_name || '').replace(/^v/, '').replace(/[-+].*$/, ''),
           url: String(rel.html_url || 'https://github.com/sfumato-ai/seppia/releases'),
         };
+        pokeUi();
       })
-      .catch(() => { latestRelease = false; });
+      .catch(() => { latestRelease = false; pokeUi(); });
   }
   return latestReleasePromise;
 }
@@ -3261,8 +3296,9 @@ function refreshSeppiRelease() {
         tag: String(rel.tag_name || '').replace(/^v/, ''),
         zipUrl: zip ? zip.browser_download_url : '',
       };
+      pokeUi();
     })
-    .catch(() => { seppiRelease = false; });
+    .catch(() => { seppiRelease = false; pokeUi(); });
 }
 
 function warmVersionInfo() {
