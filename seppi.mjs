@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.3';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.4';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -112,7 +112,8 @@ const DEFAULTS = {
   // chunk; the server default (2048) is below the --image-max-tokens gate
   // (4096), so bigger screenshots die in plan::validate. 0 = omit (server default).
   prefillChunk: 4096,
-  // Park a warm prefix on NVMe after the server is up (seppia warmup).
+  // Park the agent's warm prefix on NVMe when seppi starts (entry warmup —
+  // before the server, since warmup needs exclusive GPU). false disables it.
   warmup: true,
   // LoRA: loraDir is scanned for adapters; loraAdapters lists explicit paths
   // (each may carry a :scale suffix, e.g. C:\models\adapters\mylora.gguf:0.8).
@@ -938,6 +939,7 @@ async function startServer() {
     await showVisionState();
     return true;
   }
+  await waitForWarmup(); // the entry warmup owns the GPU until it exits
   const presetPath = expand(String(config.modelsPreset || '').trim());
   const presetMode = !!(presetPath && fs.existsSync(presetPath) && serverSupports('0.8.3'));
   if (presetMode) syncPresetFromConfig(presetPath);
@@ -1169,39 +1171,116 @@ function warmupEngineArgs(modelPath) {
   return args;
 }
 
-// Park a warm prefix so turn 1 of every session restores instead of
-// re-prefilling. Skipped when the engine+prompt combination is unchanged.
-// Runs non-blocking (the agent picker / TUI owns the screen while it works):
-// resolves to 'ok' | 'failed' | null and lets the caller print the outcome.
-async function warmupServer(modelPath, exe) {
-  if (config.warmup === false) return null;
+// Park the agent's warm prefix on NVMe when seppi starts, so turn 1 of any
+// session restores instead of re-prefilling. Warmup needs the whole GPU, so
+// it runs at entry — while the user browses menus — never next to a live
+// server. startServer() and cmdBench() wait for it before spawning an engine.
+let warmupJob = null; // { child, key, startedAt, ok, done } while one runs
+
+function warmupKeyFor(modelPath, exe) {
   const engineArgs = warmupEngineArgs(modelPath);
-  const key = crypto.createHash('sha256')
+  return crypto.createHash('sha256')
     .update(JSON.stringify({ exe, engineArgs, system: WARMUP_SYSTEM, user: WARMUP_USER }))
     .digest('hex').slice(0, 32);
-  if (config.warmupKey === key) return null;
-  const payloadFile = path.join(CONFIG_DIR, 'warmup.json');
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  fs.writeFileSync(payloadFile, JSON.stringify({
-    messages: [
-      { role: 'system', content: WARMUP_SYSTEM },
-      { role: 'user', content: WARMUP_USER },
-    ],
-    tools: [],
-  }));
-  console.log(cyan('Warming up KV cache in the background (one-time per config change)…'));
-  const code = await new Promise((resolve) => {
-    const child = spawn(exe, ['warmup', ...engineArgs, '--messages', payloadFile],
+}
+
+// Model to warm: explicit config path, else the preset's load-on-startup.
+// '' on fresh installs / missing models — warmup then skips silently.
+function resolveWarmupModel() {
+  const mp = expand(String(config.modelPath || '').trim());
+  if (mp && fs.existsSync(mp)) return mp;
+  const pp = expand(String(config.modelsPreset || '').trim());
+  if (!pp || !fs.existsSync(pp)) return '';
+  try {
+    const raw = fs.readFileSync(pp, 'utf8');
+    const los = (raw.match(/^\s*load-on-startup\s*=\s*(.+?)\s*$/mi) || [])[1];
+    if (!los) return '';
+    const parts = raw.split(/^\s*\[([^\]]+)\]\s*$/mi);
+    for (let i = 1; i < parts.length; i += 2) {
+      if (parts[i].trim() !== los) continue;
+      const m = (parts[i + 1].match(/^\s*model\s*=\s*(.+?)\s*$/mi) || [])[1];
+      if (m) { const p = expand(m); if (fs.existsSync(p)) return p; }
+    }
+  } catch { /* unreadable ini */ }
+  return '';
+}
+
+// Fire-and-forget entry warmup. Skips when: warmup is off, dry run, a server
+// is already up, engine/model aren't installed (fresh install), kv-disk is
+// off (nowhere to park), the key is already parked, or an attempt <30 min
+// ago is in flight (its child may outlive the previous seppi).
+async function startEntryWarmup() {
+  try {
+    if (DRY_RUN || config.warmup === false) return;
+    if (await probeServer(800)) return;
+    const exe = findSeppiaExe();
+    if (!exe) return;
+    if (String(config.kvDisk || '').trim() === 'off') return;
+    const modelPath = resolveWarmupModel();
+    if (!modelPath) return;
+    const key = warmupKeyFor(modelPath, exe);
+    if (config.warmupKey === key) return;
+    if (config.warmupPending === key && Date.now() - Number(config.warmupPendingAt || 0) < 30 * 60 * 1000) return;
+    const payloadFile = path.join(CONFIG_DIR, 'warmup.json');
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(payloadFile, JSON.stringify({
+      messages: [
+        { role: 'system', content: WARMUP_SYSTEM },
+        { role: 'user', content: WARMUP_USER },
+      ],
+      tools: [],
+    }));
+    const child = spawn(exe, ['warmup', ...warmupEngineArgs(modelPath), '--messages', payloadFile],
       { stdio: 'ignore', windowsHide: true });
-    child.on('error', () => resolve(1));
-    child.on('exit', (c) => resolve(c ?? 1));
-  });
-  if (code === 0) {
-    config.warmupKey = key;
+    const job = { child, key, startedAt: Date.now(), ok: null };
+    job.done = new Promise((resolve) => {
+      const finish = (ok) => {
+        job.ok = ok;
+        if (ok) config.warmupKey = key;
+        if (config.warmupPending === key) { config.warmupPending = ''; config.warmupPendingAt = 0; }
+        try { saveConfig(); } catch { /* config unwritable */ }
+        resolve();
+      };
+      child.on('error', () => finish(false));
+      child.on('exit', (c) => finish(c === 0));
+    });
+    warmupJob = job;
+    config.warmupPending = key;
+    config.warmupPendingAt = Date.now();
     saveConfig();
-    return 'ok';
+    console.log(cyan('⏳ Warming up KV prefix in the background (one-time per config change)…'));
+  } catch { /* warmup must never break startup */ }
+}
+
+// Serialize the GPU: block until an in-flight entry warmup exits. The engine's
+// progress isn't observable (stdio ignored), so the bar is an asymptotic time
+// estimate, capped at 99% until the real exit arrives.
+async function waitForWarmup(what = 'server start') {
+  const job = warmupJob;
+  if (!job) return;
+  const BAR = 26;
+  const killT = setTimeout(() => { try { job.child.kill(); } catch { /* already gone */ } }, 180000);
+  if (isTTY) {
+    const line = () => {
+      const el = (Date.now() - job.startedAt) / 1000;
+      const pct = Math.min(99, Math.round(100 * (1 - Math.exp(-el / 40))));
+      const filled = Math.round((pct / 100) * BAR);
+      process.stdout.write('\r\x1b[K⏳ warmup ' + '█'.repeat(filled) + '░'.repeat(BAR - filled)
+        + ' ' + String(pct).padStart(3) + '%  (' + Math.round(el) + 's — ' + what + ' deferred)');
+    };
+    line();
+    const iv = setInterval(line, 250);
+    await job.done;
+    clearInterval(iv);
+    process.stdout.write('\r\x1b[K');
+  } else {
+    console.log('warmup in progress — ' + what + ' deferred until it finishes');
+    await job.done;
   }
-  return 'failed';
+  clearTimeout(killT);
+  warmupJob = null;
+  if (job.ok) console.log(green('✓ warm prefix parked'));
+  else console.log(yellow('Warmup failed (non-fatal) — first response will re-prefill.'));
 }
 
 // Watch the server log after launch: succeed silently once /health answers,
@@ -2229,7 +2308,7 @@ async function pickAdvanced() {
     { label: 'KV disk parking', description: config.kvDisk || 'off', value: 'kvd' },
     { label: 'MoE host budget', description: config.moeHostBudget || 'auto (server)', value: 'mohb' },
     { label: 'Prefill chunk', description: (Number(config.prefillChunk) > 0) ? `${config.prefillChunk} tokens` : 'server default', value: 'prefill' },
-    { label: 'Warmup prefix', description: config.warmup === false ? 'off' : 'on', value: 'warmup' },
+    { label: 'Warmup prefix', description: config.warmup === false ? 'off — no prefix pre-parking' : 'on — parks the agent prefix when seppi starts', value: 'warmup' },
     { label: 'Max loaded models', description: String(Number(config.maxLoadedModels) || 1), value: 'mlm' },
     { label: 'Queue timeout (s)', description: `cold-swap headroom: ${Number(config.queueTimeoutS) || 0}`, value: 'qts' },
     { label: 'Draft tuning', description: `${Number(config.draftTokens) || 'auto'} tokens · confidence ${config.minConfidence || 'auto'}`, value: 'draft' },
@@ -2256,7 +2335,7 @@ async function pickAdvanced() {
     await pickPrefillChunk();
   } else if (action === 'warmup') {
     config.warmup = config.warmup !== false;
-    if (config.warmup === false) config.warmupKey = '';
+    if (config.warmup === false) { config.warmupKey = ''; config.warmupPending = ''; config.warmupPendingAt = 0; }
     saveConfig();
   } else if (action === 'mlm') {
     const t = await promptText('Max loaded models (1 = swap on demand):', String(Number(config.maxLoadedModels) || 1),
@@ -3522,15 +3601,12 @@ async function cmdStatus() {
 async function cmdServe() {
   const ok = await startServer();
   if (!ok || DRY_RUN) { if (!ok) process.exitCode = 1; return; }
-  const model = expand(config.modelPath);
-  const exe = findSeppiaExe() || 'seppia';
   let outcome = '';
   for (let i = 0; i < 3; i++) {
     outcome = await watchStartup();
     if (outcome === 'retry') continue;
     break;
   }
-  if (outcome === 'ready') await warmupServer(model, exe);
   if (outcome === 'dismissed') {
     console.log(yellow('No context fits this GPU — server not running.'));
     process.exitCode = 1;
@@ -3596,6 +3672,8 @@ async function cmdBench(argv, opts = {}) {
     console.log(dim('  seppia ' + args.join(' ')));
     return { code: 0, bench: null };
   }
+  // Our own entry warmup (if any) owns the GPU until it exits — wait it out.
+  await waitForWarmup('bench');
   if (await probeServer()) {
     if (!isTTY) {
       console.error('A server is running on port ' + config.port + ' — bench loads the model itself and will fight it for VRAM. Stop it first (`seppi stop`).');
@@ -3610,6 +3688,26 @@ async function cmdBench(argv, opts = {}) {
     if (!act || act === 'cancel') return { code: 0, bench: null };
     if (act === 'stop') {
       await stopServer();
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  // An engine can hold VRAM without answering on the port (orphaned warmup
+  // child from a previous seppi, hung server) — the bench would fight it.
+  const strays = seppiaPids().filter((p) => !(warmupJob && p === warmupJob.child.pid));
+  if (strays.length) {
+    if (!isTTY) {
+      console.error('seppia process(es) ' + strays.join(', ') + ' holding VRAM — stop them before benching.');
+      process.exitCode = 1;
+      return { code: 1, bench: null };
+    }
+    const act = await pick('seppia process(es) ' + strays.join(', ') + ' running (not answering on port ' + config.port + ')', [
+      { label: 'Stop them and bench', description: 'recommended — the bench needs the VRAM', value: 'stop' },
+      { label: 'Run anyway', description: 'VRAM conflict likely', value: 'go' },
+      { label: 'Cancel', value: 'cancel' },
+    ]);
+    if (!act || act === 'cancel') return { code: 0, bench: null };
+    if (act === 'stop') {
+      killSeppiaProcesses(strays);
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
@@ -3725,6 +3823,8 @@ async function main() {
   }
 
   if (!yes && isTTY && !sub) {
+    // Park the warm prefix while the user browses menus — the GPU is free right now.
+    startEntryWarmup();
     // Show the remembered setup and let the user tweak before starting.
     for (;;) {
       const models = listModels();
@@ -3769,17 +3869,14 @@ async function main() {
   syncCopilotEntry();
   if (!ok || quiet || DRY_RUN) return;
   // Wait until the server actually answers (or catch a VRAM refusal and offer
-  // a fitting restart), then hand the terminal to the agent right away — the
-  // warm KV prefix parks in the background so turn 1 restores instead of
-  // prefilling (its outcome is reported once the agent exits).
-  const model = expand(config.modelPath);
-  const exe = findSeppiaExe() || 'seppia';
-  let warmup = null; // runs in the background; reported after the agent exits
+  // a fitting restart), then hand the terminal to the agent right away. The
+  // warm KV prefix was parked at entry (startEntryWarmup), so turn 1 of the
+  // agent session restores instead of re-prefilling.
   let ready = false;
   for (let i = 0; i < 3; i++) {
     const outcome = await watchStartup();
     if (outcome === 'retry') continue;
-    if (outcome === 'ready') { ready = true; warmup = warmupServer(model, exe); break; }
+    if (outcome === 'ready') { ready = true; break; }
     // Never hand a dead server to the agent: say why and stop.
     if (outcome === 'timeout') {
       console.log(yellow('Server did not come up within 3 minutes — check `seppi logs`.'));
@@ -3795,11 +3892,6 @@ async function main() {
     return;
   }
   await launchAiCli();
-  if (warmup) {
-    const result = await warmup;
-    if (result === 'ok') console.log(green('Warmup done.'));
-    if (result === 'failed') console.log(yellow('Warmup failed (non-fatal) — first responses will be slower.'));
-  }
 }
 
 // Shown when the server is already answering: stop / restart / cli / logs.
