@@ -37,8 +37,14 @@ Write-Host 'Zipping…'
 Compress-Archive -Path (Join-Path $Staging '*') -DestinationPath $Zip
 
 Write-Host "Creating/updating GitHub release $Tag…"
+# Probe without letting a missing release kill the script: under EAP=Stop a
+# native command's stderr ("release not found") becomes a terminating error.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 gh release view $Tag --repo Sait-t/seppi 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+$releaseExists = $LASTEXITCODE -eq 0
+$ErrorActionPreference = $prevEap
+if (-not $releaseExists) {
   gh release create $Tag --repo Sait-t/seppi --title "Seppi $Tag" --notes "Interactive Seppia server launcher. Run install.ps1 after unzipping."
 }
 gh release upload $Tag $Zip --repo Sait-t/seppi --clobber
