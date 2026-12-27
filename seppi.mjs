@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.6';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.7';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -98,7 +98,7 @@ const DEFAULTS = {
   // separate on purpose: picking a mode must never discard the weights path.
   vision: '',
   visionPath: '',
-  visionDir: '',       // folder scanned for mmproj weights (menu dropdown)
+  visionDirs: [],      // folders scanned for mmproj weights — dropdown lists only these
   visionQuant: '',
   vramBudget: '',
   // Host-RAM KV parking budget (--kv-host-budget). '' = off (fast path);
@@ -163,6 +163,11 @@ function loadConfig() {
     if (config.vision && !VISION_MODES.has(config.vision)) {
       config.visionPath = config.visionPath || config.vision;
       config.vision = '';
+    }
+    // <= 1.10.6 stored a single vision folder; it is now a list.
+    if (config.visionDir) {
+      config.visionDirs = [expand(String(config.visionDir))];
+      delete config.visionDir;
     }
   } catch { /* first run: use defaults */ }
 }
@@ -642,9 +647,9 @@ function effectiveQuant() {
   return vq ? (base ? `${base},vision=${vq}` : `vision=${vq}`) : base;
 }
 
-// All mmproj weight files visible to the vision menu: the configured vision
-// directory first (flat + one level of subdirs), then the model folder and its
-// parent (the engine only looks next to the model file itself).
+// mmproj weight files for the vision menu: only the folders the user listed
+// (flat + one level of subdirs) — stale mmproj files from other model folders
+// must not leak into the dropdown.
 function listVisionCandidates() {
   const out = [];
   const seen = new Set();
@@ -664,11 +669,10 @@ function listVisionCandidates() {
       }
     }
   };
-  const vd = expand(String(config.visionDir || '').trim());
-  if (vd && fs.existsSync(vd)) scan(vd, true);
-  const dir = path.dirname(expand(String(config.modelPath || '')));
-  scan(dir, false);
-  scan(path.dirname(dir), false);
+  for (const vd of Array.isArray(config.visionDirs) ? config.visionDirs : []) {
+    const p = expand(String(vd || '').trim());
+    if (p && fs.existsSync(p)) scan(p, true);
+  }
   return out;
 }
 
@@ -782,6 +786,21 @@ function effectiveMoeHostBudget() {
   const budgetMiB = freeMiB - pleMiB - 2048;
   if (budgetMiB < 512) return 'off';
   return `${(Math.floor(budgetMiB / 102.4) / 10).toFixed(1)}gb`;
+}
+
+// The engine pins host memory (PLE table, moe expert layers, embed table,
+// drafter codebooks) under a hard cap — 14 GiB by default, liftable through
+// SEPPIA_HOST_PIN_LIMIT_MB. A ple-io=ram + moe-host + dflash2 stack already
+// consumes ~14 GiB of pins, so the vision tower's codebook gets refused
+// ("no admitted device codebook after pin failure ... exceeds host pin").
+// Raise the cap to free RAM minus a small OS margin — never below the engine
+// default, so this can only ever widen it.
+function hostPinEnv() {
+  try {
+    const mb = Math.floor(os.freemem() / 1048576) - 512;
+    if (mb > 14336) return { SEPPIA_HOST_PIN_LIMIT_MB: String(mb) };
+  } catch { /* no freemem */ }
+  return {};
 }
 
 // /v1/stats behind the API key — used to report the real vision state after
@@ -1090,6 +1109,12 @@ async function startServer() {
     if (moeEff === 'off') console.log(yellow('warning: free RAM cannot fit the PLE pin plus an expert tier — moe-host off; close apps if the server fails to pin PLE'));
     else console.log(dim(`moe-host: expert tier capped at ${moeEff} — the engine's auto planner reserves nothing for the PLE pin`));
   }
+  // Host-pin ceiling: the engine's 14 GiB default rejects the vision tower's
+  // codebook once PLE + moe layers + drafter already fill it.
+  const pinEnv = hostPinEnv();
+  if (pinEnv.SEPPIA_HOST_PIN_LIMIT_MB) {
+    console.log(dim(`host-pin cap: ${pinEnv.SEPPIA_HOST_PIN_LIMIT_MB} MiB (engine default 14336) — vision tower + drafter codebooks fit`));
+  }
 
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
@@ -1130,6 +1155,7 @@ async function startServer() {
       // PowerShell 5.1") once the host starts — set it back immediately.
       "$Host.UI.RawUI.WindowTitle = 'Seppia server'",
       "$ErrorActionPreference = 'Continue'",
+      ...(pinEnv.SEPPIA_HOST_PIN_LIMIT_MB ? [`$env:SEPPIA_HOST_PIN_LIMIT_MB = ${q(pinEnv.SEPPIA_HOST_PIN_LIMIT_MB)}`] : []),
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
       `$exe = ${q(exe)}`,
       `$arguments = @(${args.map(q).join(', ')})`,
@@ -1162,6 +1188,7 @@ async function startServer() {
       detached: true,
       stdio: ['ignore', out, out],
       cwd: path.dirname(path.resolve(modelPath || CONFIG_DIR)),
+      env: { ...process.env, ...pinEnv },
     });
     child.unref();
   }
@@ -1330,7 +1357,7 @@ async function startWarmup(manual = false) {
       tools: [],
     }));
     const child = spawn(exe, ['warmup', ...warmupEngineArgs(modelPath), '--messages', payloadFile],
-      { stdio: 'ignore', windowsHide: true });
+      { stdio: 'ignore', windowsHide: true, env: { ...process.env, ...hostPinEnv() } });
     const job = { child, key, startedAt: Date.now(), ok: null };
     job.done = new Promise((resolve) => {
       const finish = (ok) => {
@@ -2035,35 +2062,62 @@ async function pickVision() {
   config.visionQuant = vq;
   saveConfig();
   // Weights are a separate setting: picking a mode above must never wipe them.
-  const cur = String(config.visionPath || '');
-  const cands = listVisionCandidates();
-  const items = [
-    { label: cur ? path.basename(cur) : '(auto)', description: cur || (cands.length ? `first found: ${path.basename(cands[0])}` : 'nothing found — set a vision dir'), value: 'keep' },
-  ];
-  for (const p of cands.slice(0, 12)) items.push({ label: path.basename(p), description: p, value: p });
-  items.push(
-    { label: 'Vision dir…', description: 'folder to scan for mmproj weights (one level of subdirs)', value: '__dir__' },
-    { label: 'Set path manually…', description: 'exact mmproj file (gguf/safetensors)', value: 'set' },
-    { label: 'Clear', description: "don't pass --vision-path", value: 'clear' },
-  );
-  const act = await pick('Vision weights (mmproj)', items, { current: cands.includes(cur) ? cur : null });
-  if (act === undefined) return;
-  if (act === '__dir__') {
-    const t = await promptText('Vision model directory (empty = off):', String(config.visionDir || ''),
-      (x) => (!x || fs.existsSync(expand(x))) ? null : 'directory not found');
-    if (t === undefined) return;
-    config.visionDir = t ? expand(t) : '';
-  } else if (act === 'set') {
-    const t = await promptText('mmproj path (empty = omit --vision-path):', cur,
-      (x) => (!x || fs.existsSync(expand(x))) ? null : 'path not found');
-    if (t === undefined) return;
-    config.visionPath = t ? expand(t) : '';
-  } else if (act === 'clear') {
-    config.visionPath = '';
-  } else if (act !== 'keep') {
-    config.visionPath = act; // picked a candidate file from the dropdown
+  for (;;) {
+    const cur = String(config.visionPath || '');
+    const cands = listVisionCandidates();
+    const dirs = Array.isArray(config.visionDirs) ? config.visionDirs : [];
+    const items = [
+      { label: cur ? path.basename(cur) : '(auto)', description: cur || (cands.length ? `first found: ${path.basename(cands[0])}` : 'nothing found — add a vision folder'), value: 'keep' },
+    ];
+    for (const p of cands.slice(0, 12)) items.push({ label: path.basename(p), description: p, value: p });
+    items.push(
+      { label: 'Vision dirs…', description: dirs.length ? dirs.length + ' folder(s) scanned' : 'no folders yet — dropdown stays empty', value: '__dirs__' },
+      { label: 'Set path manually…', description: 'exact mmproj file (gguf/safetensors)', value: 'set' },
+      { label: 'Clear', description: "don't pass --vision-path", value: 'clear' },
+    );
+    const act = await pick('Vision weights (mmproj)', items, { current: cands.includes(cur) ? cur : null });
+    if (act === undefined) return;
+    if (act === '__dirs__') { await manageVisionDirs(); continue; }
+    if (act === 'set') {
+      const t = await promptText('mmproj path (empty = omit --vision-path):', cur,
+        (x) => (!x || fs.existsSync(expand(x))) ? null : 'path not found');
+      if (t === undefined) return;
+      config.visionPath = t ? expand(t) : '';
+    } else if (act === 'clear') {
+      config.visionPath = '';
+    } else if (act !== 'keep') {
+      config.visionPath = act; // picked a candidate file from the dropdown
+    }
+    break;
   }
   saveConfig();
+}
+
+// Add/remove the folders the mmproj dropdown scans. Only listed folders ever
+// contribute candidates — no implicit model-folder scans.
+async function manageVisionDirs() {
+  for (;;) {
+    const dirs = Array.isArray(config.visionDirs) ? config.visionDirs : [];
+    const items = dirs.map((d, i) => ({ label: d, description: 'remove this folder', value: String(i) }));
+    items.push({ label: 'Add folder…', description: 'scanned for mmproj weights (one level of subdirs)', value: '__add__' });
+    items.push({ label: 'Done', value: '__done__' });
+    const act = await pick('Vision folders', items, { current: null });
+    if (!act || act === '__done__') return;
+    if (act === '__add__') {
+      const t = await promptText('Folder to scan (empty = cancel):', '',
+        (x) => (!x || fs.existsSync(expand(x))) ? null : 'directory not found');
+      if (t === undefined) continue;
+      if (t) {
+        if (!Array.isArray(config.visionDirs)) config.visionDirs = [];
+        const p = expand(t);
+        if (!config.visionDirs.includes(p)) config.visionDirs.push(p);
+        saveConfig();
+      }
+      continue;
+    }
+    config.visionDirs.splice(Number(act), 1);
+    saveConfig();
+  }
 }
 
 const VRAM_PRESETS = ['auto', '4gb', '8gb', '12gb', '16gb', '24gb'];
@@ -2544,7 +2598,7 @@ const PRESET_FILE = path.join(CONFIG_DIR, 'presets.json');
 
 const PRESET_KEYS = [
   'modelPath', 'drafter', 'drafterPath', 'contextSize', 'quant',
-  'vision', 'visionDir', 'visionPath', 'visionQuant', 'embedHost',
+  'vision', 'visionDirs', 'visionPath', 'visionQuant', 'embedHost',
   'kvHostBudget', 'kvDisk', 'prefillChunk', 'warmup',
   'spillMode', 'moeHostBudget', 'draftTokens', 'minConfidence',
   'pleIo', 'pleCache', 'kvGrow', 'vramBudget',
@@ -3845,22 +3899,18 @@ async function cmdBench(argv, opts = {}) {
   }
   // Our own entry warmup (if any) owns the GPU until it exits — wait it out.
   await waitForWarmup('bench');
+  // Pressing bench IS the intent — no confirm dialogs. Anything holding the
+  // GPU gets cleared automatically (piped runs can't ask, so they still
+  // refuse rather than kill blindly).
   if (await probeServer()) {
     if (!isTTY) {
       console.error('A server is running on port ' + config.port + ' — bench loads the model itself and will fight it for VRAM. Stop it first (`seppi stop`).');
       process.exitCode = 1;
       return { code: 1, bench: null };
     }
-    const act = await pick('A server is running on port ' + config.port, [
-      { label: 'Stop it and bench', description: 'recommended — the bench needs the VRAM', value: 'stop' },
-      { label: 'Run anyway', description: 'VRAM conflict likely', value: 'go' },
-      { label: 'Cancel', value: 'cancel' },
-    ]);
-    if (!act || act === 'cancel') return { code: 0, bench: null };
-    if (act === 'stop') {
-      await stopServer();
-      await new Promise((r) => setTimeout(r, 1500));
-    }
+    console.log(yellow('Stopping the server on port ' + config.port + ' — the bench needs the VRAM.'));
+    await stopServer();
+    await new Promise((r) => setTimeout(r, 1500));
   }
   // An engine can hold VRAM without answering on the port (orphaned warmup
   // child from a previous seppi, hung server) — the bench would fight it.
@@ -3871,16 +3921,9 @@ async function cmdBench(argv, opts = {}) {
       process.exitCode = 1;
       return { code: 1, bench: null };
     }
-    const act = await pick('seppia process(es) ' + strays.join(', ') + ' running (not answering on port ' + config.port + ')', [
-      { label: 'Stop them and bench', description: 'recommended — the bench needs the VRAM', value: 'stop' },
-      { label: 'Run anyway', description: 'VRAM conflict likely', value: 'go' },
-      { label: 'Cancel', value: 'cancel' },
-    ]);
-    if (!act || act === 'cancel') return { code: 0, bench: null };
-    if (act === 'stop') {
-      killSeppiaProcesses(strays);
-      await new Promise((r) => setTimeout(r, 1500));
-    }
+    console.log(yellow('Stopping seppia process(es) ' + strays.join(', ') + ' — the bench needs the VRAM.'));
+    killSeppiaProcesses(strays);
+    await new Promise((r) => setTimeout(r, 1500));
   }
   const exe = findSeppiaExe();
   if (!exe) { console.error('Could not find the `seppia` executable.'); process.exitCode = 1; return { code: 1, bench: null }; }
@@ -3889,6 +3932,7 @@ async function cmdBench(argv, opts = {}) {
     const child = spawn(exe, args, {
       stdio: 'inherit',
       cwd: path.dirname(path.resolve(modelPath)),
+      env: { ...process.env, ...hostPinEnv() },
     });
     child.on('error', () => resolve(1));
     child.on('exit', (c) => resolve(c ?? 1));
