@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.0';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.1';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -3104,9 +3104,41 @@ function refreshLatestRelease() {
   return latestReleasePromise;
 }
 
+// seppi's own releases (Sait-t/seppi): same background pattern as the engine
+// check. null = pending, false = failed, else { tag, zipUrl }.
+let seppiRelease = null;
+function refreshSeppiRelease() {
+  httpsGetJson('https://api.github.com/repos/Sait-t/seppi/releases/latest')
+    .then((rel) => {
+      const zip = (Array.isArray(rel.assets) ? rel.assets : [])
+        .find((a) => a && /\.zip$/i.test(String(a.name || '')) && a.browser_download_url);
+      seppiRelease = {
+        tag: String(rel.tag_name || '').replace(/^v/, ''),
+        zipUrl: zip ? zip.browser_download_url : '',
+      };
+    })
+    .catch(() => { seppiRelease = false; });
+}
+
 function warmVersionInfo() {
   probeEngineVersionAsync();
   refreshLatestRelease();
+  refreshSeppiRelease();
+}
+
+// True when running as the packaged single-file exe (self-update replaces it).
+// Under `node seppi.mjs` the exec path is node itself, so this stays false.
+const IS_PACKAGED = /seppi(\.exe)?$/i.test(process.execPath);
+
+// One-line self-update status for menus: current version + newest release.
+function seppiSelfLine() {
+  if (!IS_PACKAGED) return 'running from source — no packaged exe to update';
+  const rel = seppiRelease && seppiRelease !== false ? seppiRelease : null;
+  if (!rel) return `seppi ${VERSION}` + (seppiRelease === null ? ' · checking…' : '');
+  if (!rel.tag) return `seppi ${VERSION}`;
+  return versionAtLeast(VERSION, rel.tag)
+    ? `seppi ${VERSION} (up to date)`
+    : `seppi ${VERSION} → ${rel.tag} available`;
 }
 
 // One-line engine status for menus: installed version + update state.
@@ -3170,6 +3202,70 @@ async function engineMenu() {
   if (act === 'page') { openUrl(rel ? rel.url : 'https://github.com/sfumato-ai/seppia/releases'); return; }
   if (act === 'check') { await cmdUpdate(['--check']); return; }
   if (act === 'install' || act === 'update') await cmdUpdate([]);
+}
+
+// Self-update: replace the packaged seppi exe with the newest release's.
+// The running process keeps its old code until restarted — the rename-then-
+// copy swap is what makes replacing a live exe possible on Windows.
+async function cmdSelfUpdate() {
+  if (!IS_PACKAGED) {
+    console.log('Seppi runs from source here — self-update only applies to the packaged exe.');
+    return;
+  }
+  let rel;
+  try {
+    const r = await httpsGetJson('https://api.github.com/repos/Sait-t/seppi/releases/latest');
+    const zip = (Array.isArray(r.assets) ? r.assets : [])
+      .find((a) => a && /\.zip$/i.test(String(a.name || '')) && a.browser_download_url);
+    rel = { tag: String(r.tag_name || '').replace(/^v/, ''), zipUrl: zip ? zip.browser_download_url : '' };
+  } catch (e) {
+    console.error('Could not check GitHub releases: ' + e.message);
+    process.exitCode = 1;
+    return;
+  }
+  if (!rel.tag) { console.error('Release has no tag.'); process.exitCode = 1; return; }
+  if (versionAtLeast(VERSION, rel.tag)) { console.log(green(`seppi ${VERSION} is up to date.`)); return; }
+  if (!rel.zipUrl) { console.error('The latest release has no installer zip.'); process.exitCode = 1; return; }
+  if (!isTTY) { console.error('Non-interactive: self-update needs a terminal.'); process.exitCode = 1; return; }
+  const go = await pick(`Update seppi ${VERSION} → ${rel.tag}?`, [
+    { label: 'Download & install', description: 'replaces this exe; restart seppi afterwards', value: 'go' },
+    { label: 'Cancel', value: 'no' },
+  ], { current: 'go' });
+  if (go !== 'go') return;
+  const dlDir = path.join(CONFIG_DIR, 'update');
+  fs.mkdirSync(dlDir, { recursive: true });
+  const zipPath = path.join(dlDir, `seppi-${rel.tag}.zip`);
+  console.log(`Downloading seppi ${rel.tag}…`);
+  try {
+    await downloadFile(rel.zipUrl, zipPath);
+  } catch (e) {
+    console.error('Download failed: ' + e.message);
+    process.exitCode = 1;
+    return;
+  }
+  const extractDir = path.join(dlDir, `seppi-${rel.tag}`);
+  fs.mkdirSync(extractDir, { recursive: true });
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+    `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`],
+    { stdio: 'inherit' });
+  if (r.status !== 0) { console.error('Extraction failed.'); process.exitCode = 1; return; }
+  const newExe = path.join(extractDir, 'seppi.exe');
+  if (!fs.existsSync(newExe)) { console.error('Archive did not contain seppi.exe.'); process.exitCode = 1; return; }
+  const target = process.execPath;
+  const backup = `${target}.old-${VERSION}`;
+  try {
+    fs.renameSync(target, backup); // allowed while the exe is running
+    fs.copyFileSync(newExe, target);
+  } catch (e) {
+    try { if (!fs.existsSync(target) && fs.existsSync(backup)) fs.renameSync(backup, target); } catch { /* leave as is */ }
+    console.error('Install failed: ' + e.message);
+    process.exitCode = 1;
+    return;
+  }
+  fs.rmSync(zipPath, { force: true });
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  console.log(green(`Updated seppi to ${rel.tag} (${target}). Restart seppi to use it.`));
+  console.log(dim(`Previous exe kept at ${backup}.`));
 }
 
 // ---------------------------------------------------------------------------
@@ -3583,6 +3679,11 @@ async function main() {
           get description() { return engineLine(); },
           value: 'engine',
         },
+        {
+          label: 'Seppi self-update',
+          get description() { return seppiSelfLine(); },
+          value: 'selfupdate',
+        },
         { label: 'Bench current setup…', description: 'throughput run; the result is saved next to a preset', value: 'bench' },
         { label: 'Change settings…', value: 'config' },
         { label: 'Exit', value: 'quit' },
@@ -3590,6 +3691,7 @@ async function main() {
       if (!action || action === 'quit') return;
       if (action === 'presets') { if (await cmdPresets()) return; continue; }
       if (action === 'engine') { await engineMenu(); continue; }
+      if (action === 'selfupdate') { await cmdSelfUpdate(); continue; }
       if (action === 'config') { await cmdConfig(); continue; }
       if (action === 'bench') { await benchCurrentSetup(); continue; }
       break;
@@ -3643,6 +3745,7 @@ async function serverControlMenu(quiet) {
       { label: 'Launch coding agent', description: `server stops when the agent exits: ${config.killServerOnExit ? 'yes' : 'no'}`, value: 'cli' },
       { label: 'Presets…', description: config.activePreset ? `current: ${config.activePreset} — apply to restart the server` : 'save / apply / bench setups', value: 'presets' },
       { label: 'Seppia engine', get description() { return engineLine(); }, value: 'engine' },
+      { label: 'Seppi self-update', get description() { return seppiSelfLine(); }, value: 'selfupdate' },
       { label: 'Adjust settings & restart', description: 'change context size, drafter, … and apply to the running server', value: 'adjust' },
       { label: 'Restart server', description: 'stop and start again with current settings', value: 'restart' },
       { label: 'Stop server', description: 'shut it down and exit', value: 'stop' },
@@ -3653,6 +3756,7 @@ async function serverControlMenu(quiet) {
     if (!action || action === 'exit') return;
     if (action === 'presets') { if (await cmdPresets()) return; continue; }
     if (action === 'engine') { await engineMenu(); continue; }
+    if (action === 'selfupdate') { await cmdSelfUpdate(); continue; }
     if (action === 'cli') {
       if (quiet) return;
       await launchAiCli(); // stops the server on exit when configured

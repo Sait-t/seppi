@@ -129,6 +129,8 @@ New flags are only passed when the installed seppia supports them (version-gated
 
 **No seppia installed?** `Seppi update` downloads and installs the newest release for you — the start menu's *Seppia engine* entry and `Seppi status` show the same status and offer the install/update.
 
+The launcher itself updates the same way: the start menu and the server-control menu carry a **Seppi self-update** entry next to *Seppia engine*. It compares the running exe against the newest seppi release, shows the new version when one exists, and on confirm replaces the exe in place (the previous one is kept as `<exe>.old-<version>`; restart seppi afterwards).
+
 If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically. If the server dies mid-generation with `cudaErrorIllegalAddress` (illegal GPU memory access — usually VRAM overcommit), Seppi detects it in the log and offers a restart at half the context, which leaves KV-cache headroom. Either way the smaller context applies to that run only — your saved preference is never overwritten.
 
 Settings live in `~/.seppi/config.json`. The log of the spawned server is `~/.seppi/server.log`.
