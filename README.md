@@ -63,7 +63,7 @@ vision toggle, and agent detection (`which`-based, plus `~/.local/bin`, `~/.carg
 | `Seppi ai` | Launch a coding agent without touching the server |
 | `Seppi key` | Copy / regenerate / set the API key, move the key file |
 | `Seppi logs` | Last lines of the server log |
-| `Seppi update` | Update the seppia binary to the latest release (cu134/cu128 aware) |
+| `Seppi update` | Install or update the seppia binary (`--check` compares only; cu134/cu128 aware) |
 | `Seppi presets` | Config presets: save the current setup, apply/rename (F2)/delete, bench a preset and see its result next to it |
 | `Seppi --help` | Help |
 
@@ -123,9 +123,11 @@ Under **Advanced**:
 
 New flags are only passed when the installed seppia supports them (version-gated), so older servers (0.8.0–0.8.2) keep working unchanged.
 
-### Updating the seppia binary
+### Updating / installing the seppia binary
 
-`Seppi update` checks the latest [seppia release](https://github.com/sfumato-ai/seppia/releases), detects your CUDA variant from `nvidia-smi` (driver CUDA 13+ → **cu134**, else **cu128**; override with `--cuda cu134|cu128`, `SEPPIA_CUDA`, or the `cudaVariant` config), downloads the matching archive, verifies it against the release's `SHA256SUMS.txt`, and installs it over `%LOCALAPPDATA%\seppia`. It refuses to touch a running server — stop it first (`Seppi stop`).
+`Seppi update` checks the latest [seppia release](https://github.com/sfumato-ai/seppia/releases), detects your CUDA variant from `nvidia-smi` (driver CUDA 13+ → **cu134**, else **cu128**; override with `--cuda cu134|cu128`, `SEPPIA_CUDA`, or the `cudaVariant` config), downloads the matching archive, verifies it against the release's `SHA256SUMS.txt`, and installs it over `%LOCALAPPDATA%\seppia` (`~/.local` on Linux/macOS). It refuses to touch a running server — stop it first (`Seppi stop`). `Seppi update --check` only compares installed vs. latest.
+
+**No seppia installed?** `Seppi update` downloads and installs the newest release for you — the start menu's *Seppia engine* entry and `Seppi status` show the same status and offer the install/update.
 
 If the server refuses to start because the KV cache does not fit VRAM, Seppi offers the largest context that does fit (or a custom size) and restarts automatically. If the server dies mid-generation with `cudaErrorIllegalAddress` (illegal GPU memory access — usually VRAM overcommit), Seppi detects it in the log and offers a restart at half the context, which leaves KV-cache headroom. Either way the smaller context applies to that run only — your saved preference is never overwritten.
 

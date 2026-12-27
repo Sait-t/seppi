@@ -23,13 +23,13 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, execFile } from 'node:child_process';
 import readline from 'node:readline';
 
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.8.0';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.0';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -909,7 +909,7 @@ async function startServer() {
   }
   const exe = findSeppiaExe();
   if (!exe) {
-    console.error('Could not find the `seppia` executable. Install seppia or set SEPPPI_EXE.');
+    console.error('Could not find the `seppia` executable — run `seppi update` to download and install it.');
     return false;
   }
   // A previous seppia can outlive its port (hung/crashed) while keeping its
@@ -2805,7 +2805,7 @@ function syncCopilotEntry() {
 }
 
 // ---------------------------------------------------------------------------
-// seppi update — keep the seppia binary current (cu134/cu128 aware)
+// seppi update — install / update the seppia binary (cu134/cu128 aware)
 // ---------------------------------------------------------------------------
 
 function httpsGetJson(urlString) {
@@ -2895,12 +2895,81 @@ function detectCudaVariant() {
   } catch { return 'cu128'; }
 }
 
+// Install root for a fresh install — the same place the upstream installer and
+// the seppia-runner extension use: %LOCALAPPDATA%\seppia on Windows, ~/.local
+// elsewhere. Archives carry a bin/ folder, which findSeppiaExe already probes.
+function resolveInstallRoot() {
+  if (IS_WIN && process.env.LOCALAPPDATA) return path.join(process.env.LOCALAPPDATA, 'seppia');
+  return path.join(os.homedir(), '.local');
+}
+
+// This platform's archive for the CUDA variant: the variant first, then the
+// unsuffixed legacy archive (aliases cu128), then any other cu build.
+function pickReleaseAsset(rel, variant) {
+  const osPart = IS_WIN ? 'windows' : 'linux';
+  const ext = IS_WIN ? 'zip' : 'tar\\.gz';
+  const assets = (Array.isArray(rel.assets) ? rel.assets : []).filter((a) => a && a.name && a.browser_download_url);
+  const pat = (tail) => new RegExp(`^seppia-${osPart}-x86_64${tail}\\.${ext}$`, 'i');
+  return assets.find((a) => pat(`-${variant}`).test(a.name))
+    || (variant === 'cu128' ? assets.find((a) => pat('').test(a.name)) : undefined)
+    || assets.find((a) => pat('-cu\\d+').test(a.name));
+}
+
+// Download the release archive, verify it against SHA256SUMS.txt, and extract
+// it into installRoot (the archives carry a bin/ folder). Resolves to the
+// installed binary's path; rejects on any failure.
+async function fetchAndInstallRelease(rel, installRoot) {
+  const variant = detectCudaVariant();
+  const asset = pickReleaseAsset(rel, variant);
+  if (!asset) throw new Error(`no ${variant} archive for this platform in the release`);
+  const dlDir = path.join(CONFIG_DIR, 'update');
+  fs.mkdirSync(dlDir, { recursive: true });
+  const dest = path.join(dlDir, asset.name);
+  console.log(`Downloading ${asset.name} …`);
+  try {
+    await downloadFile(asset.browser_download_url, dest);
+  } catch (e) {
+    fs.rmSync(dest, { force: true });
+    throw new Error('download failed: ' + e.message);
+  }
+  // Verify against the release's SHA256SUMS.txt when available.
+  const sums = (Array.isArray(rel.assets) ? rel.assets : []).find((a) => a && a.name === 'SHA256SUMS.txt');
+  if (sums && sums.browser_download_url) {
+    const text = await downloadText(sums.browser_download_url);
+    const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.split(/\s+/).pop() === asset.name);
+    const expected = line ? line.split(/\s+/)[0].toLowerCase() : '';
+    if (expected) {
+      const actual = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
+      if (actual !== expected) {
+        fs.rmSync(dest, { force: true });
+        throw new Error('SHA256 mismatch — download discarded');
+      }
+      console.log(green('SHA256 verified.'));
+    }
+  }
+  fs.mkdirSync(installRoot, { recursive: true });
+  if (IS_WIN) {
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      `Expand-Archive -LiteralPath '${dest.replace(/'/g, "''")}' -DestinationPath '${installRoot.replace(/'/g, "''")}' -Force`],
+      { stdio: 'inherit' });
+    if (r.status !== 0) { fs.rmSync(dest, { force: true }); throw new Error('extraction failed'); }
+  } else {
+    const r = spawnSync('tar', ['-xzf', dest, '-C', installRoot], { stdio: 'inherit' });
+    if (r.status !== 0) { fs.rmSync(dest, { force: true }); throw new Error('extraction failed'); }
+  }
+  fs.rmSync(dest, { force: true });
+  const bin = path.join(installRoot, 'bin', IS_WIN ? 'seppia.exe' : 'seppia');
+  if (!fs.existsSync(bin)) throw new Error(`archive extracted but ${bin} is missing`);
+  return bin;
+}
+
+// `seppi update [--check] [-y]` — report or perform the install/update. With
+// no seppia on the machine it installs the latest release instead of failing.
 async function cmdUpdate(argv) {
   const yes = argv.includes('-y') || argv.includes('--yes');
+  const checkOnly = argv.includes('--check') || argv.includes('-c');
   const exe = findSeppiaExe();
-  if (!exe) { console.error('Could not find the `seppia` executable.'); process.exitCode = 1; return; }
-  const installed = seppiaVersion(exe);
-  console.log(`Installed: ${installed || 'unknown version'} at ${exe}`);
+  const installed = exe ? seppiaVersion(exe) : '';
   let rel;
   try {
     rel = await httpsGetJson('https://api.github.com/repos/sfumato-ai/seppia/releases/latest');
@@ -2912,21 +2981,43 @@ async function cmdUpdate(argv) {
   const latest = String(rel.tag_name || '').replace(/^v/, '');
   if (!latest) { console.error('Release has no tag.'); process.exitCode = 1; return; }
   const variant = detectCudaVariant();
+  console.log(exe
+    ? `Installed: ${installed || 'unknown version'} at ${exe}`
+    : 'Installed: no seppia binary found on this machine');
   console.log(`Latest release: v${latest} · CUDA variant: ${variant} (override: SEPPIA_CUDA env, config cudaVariant)`);
-  if (installed && versionAtLeast(installed, latest)) {
-    console.log(green('Already up to date.'));
+  if (checkOnly) {
+    if (!exe) console.log(yellow('seppia is not installed — run `seppi update` to download and install it.'));
+    else if (installed && versionAtLeast(installed, latest)) console.log(green('Already up to date.'));
+    else console.log(yellow(`Update available — run \`seppi update\` to install v${latest}.`));
     return;
   }
-  const osPart = IS_WIN ? 'windows' : 'linux';
-  const ext = IS_WIN ? 'zip' : 'tar.gz';
-  const assets = Array.isArray(rel.assets) ? rel.assets : [];
-  const find = (name) => assets.find((a) => a && a.name === name);
-  // Variant first; the unsuffixed legacy archive aliases cu128.
-  const asset = find(`seppia-${osPart}-x86_64-${variant}.${ext}`)
-    || (variant === 'cu134' ? undefined : find(`seppia-${osPart}-x86_64.${ext}`));
-  if (!asset || !asset.browser_download_url) {
-    console.error(`No ${variant} asset for ${osPart} in v${latest}.`);
-    process.exitCode = 1;
+  if (!exe) {
+    // Nothing installed: offer to download and install the latest release.
+    if (!yes && !isTTY) {
+      console.error('Non-interactive: re-run with -y to download and install.');
+      process.exitCode = 1;
+      return;
+    }
+    if (!yes) {
+      const go = await pick('seppia is not installed', [
+        { label: `Install seppia v${latest}`, description: (pickReleaseAsset(rel, variant) || {}).name || 'latest release', value: 'go' },
+        { label: 'Cancel', value: 'no' },
+      ], { current: 'go' });
+      if (go !== 'go') return;
+    }
+    try {
+      const bin = await fetchAndInstallRelease(rel, resolveInstallRoot());
+      invalidateEngineCache();
+      console.log(green(`Installed seppia v${latest} → ${bin}`));
+      console.log(dim('Seppi finds it automatically — start the server with `seppi`.'));
+    } catch (e) {
+      console.error('Install failed: ' + e.message);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (installed && versionAtLeast(installed, latest)) {
+    console.log(green('Already up to date.'));
     return;
   }
   if (await probeServer()) {
@@ -2935,64 +3026,150 @@ async function cmdUpdate(argv) {
     process.exitCode = 1;
     return;
   }
-  if (!yes && isTTY) {
+  if (!yes && !isTTY) {
+    console.error('Non-interactive: re-run with -y to download and install.');
+    process.exitCode = 1;
+    return;
+  }
+  if (!yes) {
     const go = await pick(`Update seppia ${installed || '?'} → ${latest}?`, [
       { label: 'Download & install', value: 'go' },
       { label: 'Cancel', value: 'no' },
     ], { current: 'go' });
     if (go !== 'go') return;
   }
-  if (!yes && !isTTY) {
-    console.error('Non-interactive: re-run with -y to download and install.');
-    process.exitCode = 1;
-    return;
-  }
-  const dlDir = path.join(CONFIG_DIR, 'update');
-  fs.mkdirSync(dlDir, { recursive: true });
-  const dest = path.join(dlDir, asset.name);
-  console.log(`Downloading ${asset.name} …`);
   try {
-    await downloadFile(asset.browser_download_url, dest);
+    // Existing install: extract over its own root (parent of the bin dir).
+    const bin = await fetchAndInstallRelease(rel, path.dirname(path.dirname(exe)));
+    invalidateEngineCache();
+    let now = '?';
+    try {
+      const r = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+      now = String(r.stdout || '').trim();
+    } catch { /* ignore */ }
+    console.log(green(`Updated to ${now}. Start the server as usual (seppi).`));
   } catch (e) {
-    console.error('Download failed: ' + e.message);
+    console.error('Update failed: ' + e.message);
     process.exitCode = 1;
-    return;
   }
-  // Verify against the release's SHA256SUMS.txt when available.
-  const sums = find('SHA256SUMS.txt');
-  if (sums && sums.browser_download_url) {
-    const text = await downloadText(sums.browser_download_url);
-    const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.split(/\s+/).pop() === asset.name);
-    const expected = line ? line.split(/\s+/)[0].toLowerCase() : '';
-    if (expected) {
-      const actual = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
-      if (actual !== expected) {
-        fs.rmSync(dest, { force: true });
-        console.error('SHA256 mismatch — download discarded.');
-        process.exitCode = 1;
-        return;
-      }
-      console.log(green('SHA256 verified.'));
-    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine status: installed version, update check, install — shared by the
+// menus, `seppi status`, and `seppi update`.
+// ---------------------------------------------------------------------------
+
+// Menus re-render on every keypress, so the exe/version probes are cached and
+// warmed in the background at startup (warmVersionInfo).
+let engineExeCache; // undefined = not probed yet; null = not found
+
+function engineExe() {
+  if (engineExeCache === undefined) engineExeCache = findSeppiaExe();
+  return engineExeCache;
+}
+
+// Drop the cached probes after an install/update so the next read re-probes.
+function invalidateEngineCache() {
+  seppiaVersionCache = undefined;
+  engineExeCache = undefined;
+}
+
+// Async --version probe filling seppiaVersionCache without blocking a render.
+function probeEngineVersionAsync() {
+  const exe = engineExe();
+  if (!exe || seppiaVersionCache !== undefined) return;
+  execFile(exe, ['--version'], { timeout: 10000, windowsHide: true }, (err, stdout) => {
+    if (err) return;
+    const m = String(stdout).match(/(\d+\.\d+(?:\.\d+)?)/);
+    if (m && seppiaVersionCache === undefined) seppiaVersionCache = m[1];
+  });
+}
+
+// Latest release, fetched in the background: null = pending, false = failed,
+// otherwise { tag, url }. The promise is shared so `seppi status` can await
+// the same in-flight request instead of firing a second one.
+let latestRelease = null;
+let latestReleasePromise = null;
+function refreshLatestRelease() {
+  if (!latestReleasePromise) {
+    latestReleasePromise = httpsGetJson('https://api.github.com/repos/sfumato-ai/seppia/releases/latest')
+      .then((rel) => {
+        latestRelease = {
+          tag: String(rel.tag_name || '').replace(/^v/, '').replace(/[-+].*$/, ''),
+          url: String(rel.html_url || 'https://github.com/sfumato-ai/seppia/releases'),
+        };
+      })
+      .catch(() => { latestRelease = false; });
   }
-  // Archives extract a bin/ folder; aim at the install root (parent of bin).
-  const root = path.dirname(path.dirname(exe));
-  if (IS_WIN) {
-    const r = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-      `Expand-Archive -LiteralPath '${dest.replace(/'/g, "''")}' -DestinationPath '${root.replace(/'/g, "''")}' -Force`],
-      { stdio: 'inherit' });
-    if (r.status !== 0) { console.error('Extraction failed.'); process.exitCode = 1; return; }
-  } else {
-    const r = spawnSync('tar', ['-xzf', dest, '-C', root], { stdio: 'inherit' });
-    if (r.status !== 0) { console.error('Extraction failed.'); process.exitCode = 1; return; }
-  }
-  fs.rmSync(dest, { force: true });
-  let now = '?';
+  return latestReleasePromise;
+}
+
+function warmVersionInfo() {
+  probeEngineVersionAsync();
+  refreshLatestRelease();
+}
+
+// One-line engine status for menus: installed version + update state.
+function engineLine() {
+  const exe = engineExe();
+  if (!exe) return 'not installed — Seppi can download and install it';
+  const v = seppiaVersion(exe) || 'unknown version';
+  const rel = latestRelease && latestRelease !== false ? latestRelease : null;
+  if (!rel) return `seppia ${v}` + (latestRelease === null ? ' · checking for updates…' : '');
+  return versionAtLeast(v, rel.tag) ? `seppia ${v} (up to date)` : `seppia ${v} → ${rel.tag} available`;
+}
+
+// Installed engine version for `seppi status` — uses the cache when warm,
+// otherwise one --version call (never blocks longer than that).
+async function engineStatus() {
+  const exe = engineExe();
+  if (!exe) return { exe: null, version: '' };
+  if (seppiaVersionCache !== undefined) return { exe, version: seppiaVersionCache };
+  const version = await new Promise((resolve) => {
+    execFile(exe, ['--version'], { timeout: 10000, windowsHide: true }, (err, stdout) => {
+      const m = !err && String(stdout).match(/(\d+\.\d+(?:\.\d+)?)/);
+      seppiaVersionCache = m ? m[1] : '';
+      resolve(seppiaVersionCache);
+    });
+  });
+  return { exe, version };
+}
+
+function openUrl(url) {
   try {
-    const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
-    now = String(r.stdout || '').trim();
-  } catch { /* ignore */ }
-  console.log(green(`Updated to ${now}. Start the server as usual (seppi).`));
+    if (IS_WIN) {
+      spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        `Start-Process '${url.replace(/'/g, "''")}'`], { detached: true, stdio: 'ignore' }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch { /* no browser opener available */ }
+}
+
+// The engine menu: see the installed version, check for updates, install or
+// update — the CLI counterpart of the extension's status-bar entry.
+async function engineMenu() {
+  const exe = engineExe();
+  const v = exe ? (seppiaVersion(exe) || 'unknown version') : '';
+  const rel = latestRelease && latestRelease !== false ? latestRelease : null;
+  console.log(exe ? `seppia ${v} — ${exe}` : 'seppia is not installed on this machine.');
+  if (rel) console.log(`Latest release: ${rel.tag} — ${rel.url}`);
+  const items = [];
+  if (!exe) {
+    items.push({ label: `Install seppia${rel ? ' v' + rel.tag : ''}…`, description: 'download the latest release from GitHub', value: 'install' });
+  } else if (rel && !versionAtLeast(v, rel.tag)) {
+    items.push({ label: `Update seppia → v${rel.tag}`, description: 'download, verify, and install over the current binary', value: 'update' });
+  }
+  items.push({ label: 'Check for updates', description: 'compare against GitHub (no download)', value: 'check' });
+  items.push({ label: 'Open release page', description: 'in the browser', value: 'page' });
+  items.push({ label: 'Back', value: '__back__' });
+  const act = await pick('Seppia engine', items);
+  if (!act || act === '__back__') return;
+  if (act === 'page') { openUrl(rel ? rel.url : 'https://github.com/sfumato-ai/seppia/releases'); return; }
+  if (act === 'check') { await cmdUpdate(['--check']); return; }
+  if (act === 'install' || act === 'update') await cmdUpdate([]);
 }
 
 // ---------------------------------------------------------------------------
@@ -3016,7 +3193,8 @@ Commands:
   ai          Launch a coding agent without touching the server
   key         Manage the API key
   logs        Show the last lines of the server log
-  update      Update the seppia binary (cu134/cu128 aware; -y to skip the prompt)
+  update      Install or update the seppia binary (--check compares only;
+              cu134/cu128 aware; -y skips the prompt)
   bench       Offline throughput bench (smoke|short|code|agent|long|all|v3) [model-path]
   presets     Config presets: save/apply/rename (F2) setups, bench them, see results
   version     Print the version (also: -v, --version)
@@ -3159,6 +3337,21 @@ async function cmdStatus() {
   console.log(up
     ? green(`Seppia server is running on http://127.0.0.1:${config.port}`)
     : yellow(`No server on port ${config.port}.`));
+  const { exe, version } = await engineStatus();
+  if (!exe) {
+    console.log(yellow('seppia engine: not installed — `seppi update` downloads and installs it.'));
+    return;
+  }
+  // Give the background release check a moment to land (it usually already has).
+  await Promise.race([refreshLatestRelease(), new Promise((r) => setTimeout(r, 2500))]);
+  const rel = latestRelease && latestRelease !== false ? latestRelease : null;
+  let tail = '';
+  if (rel) {
+    tail = version && !versionAtLeast(version, rel.tag)
+      ? yellow(` — v${rel.tag} available (run \`seppi update\`)`)
+      : dim(' — up to date');
+  }
+  console.log(`seppia engine: ${version || 'unknown version'} at ${exe}${tail}`);
 }
 
 // `seppi serve` — server only: no settings review, no agent launch. Starts the
@@ -3328,6 +3521,10 @@ async function main() {
     console.log('seppi ' + VERSION);
     return;
   }
+  // Warm the engine-status probes (installed version + latest release) in the
+  // background so the menus and `seppi status` can show them without paying
+  // for a network/proc round-trip. `update` does its own checks.
+  if (cmd !== 'update') warmVersionInfo();
 
   const known = new Set(['start', 'serve', 'stop', 'restart', 'status', 'config', 'models', 'ai', 'key', 'logs', 'update', 'bench', 'presets', 'help', '--help', '-h', 'version']);
   let sub = known.has(cmd) ? cmd : '';
@@ -3381,12 +3578,18 @@ async function main() {
           description: config.activePreset ? `current: ${config.activePreset}` : 'none applied — save / apply / bench setups',
           value: 'presets',
         },
+        {
+          label: 'Seppia engine',
+          get description() { return engineLine(); },
+          value: 'engine',
+        },
         { label: 'Bench current setup…', description: 'throughput run; the result is saved next to a preset', value: 'bench' },
         { label: 'Change settings…', value: 'config' },
         { label: 'Exit', value: 'quit' },
       ], {});
       if (!action || action === 'quit') return;
       if (action === 'presets') { if (await cmdPresets()) return; continue; }
+      if (action === 'engine') { await engineMenu(); continue; }
       if (action === 'config') { await cmdConfig(); continue; }
       if (action === 'bench') { await benchCurrentSetup(); continue; }
       break;
@@ -3439,6 +3642,7 @@ async function serverControlMenu(quiet) {
     const action = await pick('Server controls', [
       { label: 'Launch coding agent', description: `server stops when the agent exits: ${config.killServerOnExit ? 'yes' : 'no'}`, value: 'cli' },
       { label: 'Presets…', description: config.activePreset ? `current: ${config.activePreset} — apply to restart the server` : 'save / apply / bench setups', value: 'presets' },
+      { label: 'Seppia engine', get description() { return engineLine(); }, value: 'engine' },
       { label: 'Adjust settings & restart', description: 'change context size, drafter, … and apply to the running server', value: 'adjust' },
       { label: 'Restart server', description: 'stop and start again with current settings', value: 'restart' },
       { label: 'Stop server', description: 'shut it down and exit', value: 'stop' },
@@ -3448,6 +3652,7 @@ async function serverControlMenu(quiet) {
     ], {});
     if (!action || action === 'exit') return;
     if (action === 'presets') { if (await cmdPresets()) return; continue; }
+    if (action === 'engine') { await engineMenu(); continue; }
     if (action === 'cli') {
       if (quiet) return;
       await launchAiCli(); // stops the server on exit when configured
