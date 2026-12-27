@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.7';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.8';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -773,34 +773,25 @@ function pleSizeMiB() {
 // The engine's moe-host 'auto' planner reserves nothing for the PLE pin that
 // follows it: with ple-io=ram the two pins compete for free RAM and the second
 // cudaHostRegister OOMs, which is a fatal startup check (load.cpp:2718). So
-// seppi computes the expert-tier budget itself — free RAM minus the PLE table
-// (learned from the log) minus a churn margin. Explicit sizes and 'off' always
-// win; with any other ple-io the engine degrades gracefully (staging/mmap) and
-// the configured value passes through untouched.
+// seppi computes the expert-tier budget itself, under TWO constraints:
+//  - free RAM minus the PLE table (learned from the log) minus a churn margin;
+//  - the engine pins EVERYTHING (PLE + experts + embed + drafter codebooks)
+//    under a hard ~14 GiB cap; ignoring it lets the planner overfill host pins
+//    until the vision/drafter codebook pin fails ("exceeds host pin"). 1.10.7
+//    raised that cap instead and the planner answered by cramming expert cache
+//    into VRAM until KV collapsed to 16 tokens — the cap is load-bearing.
+// Explicit sizes and 'off' always win; with any other ple-io the engine
+// degrades gracefully (staging/mmap) and the configured value passes through.
 function effectiveMoeHostBudget() {
   const raw = String(config.moeHostBudget || '').trim();
   if (raw && raw !== 'auto') return raw;
   if (String(config.pleIo || '').trim() !== 'ram') return raw;
   const freeMiB = Math.floor(os.freemem() / 1048576);
   const pleMiB = pleSizeMiB() || 11264; // 11 GiB until the log teaches otherwise
-  const budgetMiB = freeMiB - pleMiB - 2048;
+  // 900 MiB of the 14 GiB cap stays for embed table + drafter codebooks + churn.
+  const budgetMiB = Math.min(freeMiB - pleMiB - 2048, 14336 - pleMiB - 900);
   if (budgetMiB < 512) return 'off';
   return `${(Math.floor(budgetMiB / 102.4) / 10).toFixed(1)}gb`;
-}
-
-// The engine pins host memory (PLE table, moe expert layers, embed table,
-// drafter codebooks) under a hard cap — 14 GiB by default, liftable through
-// SEPPIA_HOST_PIN_LIMIT_MB. A ple-io=ram + moe-host + dflash2 stack already
-// consumes ~14 GiB of pins, so the vision tower's codebook gets refused
-// ("no admitted device codebook after pin failure ... exceeds host pin").
-// Raise the cap to free RAM minus a small OS margin — never below the engine
-// default, so this can only ever widen it.
-function hostPinEnv() {
-  try {
-    const mb = Math.floor(os.freemem() / 1048576) - 512;
-    if (mb > 14336) return { SEPPIA_HOST_PIN_LIMIT_MB: String(mb) };
-  } catch { /* no freemem */ }
-  return {};
 }
 
 // /v1/stats behind the API key — used to report the real vision state after
@@ -1109,12 +1100,6 @@ async function startServer() {
     if (moeEff === 'off') console.log(yellow('warning: free RAM cannot fit the PLE pin plus an expert tier — moe-host off; close apps if the server fails to pin PLE'));
     else console.log(dim(`moe-host: expert tier capped at ${moeEff} — the engine's auto planner reserves nothing for the PLE pin`));
   }
-  // Host-pin ceiling: the engine's 14 GiB default rejects the vision tower's
-  // codebook once PLE + moe layers + drafter already fill it.
-  const pinEnv = hostPinEnv();
-  if (pinEnv.SEPPIA_HOST_PIN_LIMIT_MB) {
-    console.log(dim(`host-pin cap: ${pinEnv.SEPPIA_HOST_PIN_LIMIT_MB} MiB (engine default 14336) — vision tower + drafter codebooks fit`));
-  }
 
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
@@ -1155,7 +1140,6 @@ async function startServer() {
       // PowerShell 5.1") once the host starts — set it back immediately.
       "$Host.UI.RawUI.WindowTitle = 'Seppia server'",
       "$ErrorActionPreference = 'Continue'",
-      ...(pinEnv.SEPPIA_HOST_PIN_LIMIT_MB ? [`$env:SEPPIA_HOST_PIN_LIMIT_MB = ${q(pinEnv.SEPPIA_HOST_PIN_LIMIT_MB)}`] : []),
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
       `$exe = ${q(exe)}`,
       `$arguments = @(${args.map(q).join(', ')})`,
@@ -1188,7 +1172,6 @@ async function startServer() {
       detached: true,
       stdio: ['ignore', out, out],
       cwd: path.dirname(path.resolve(modelPath || CONFIG_DIR)),
-      env: { ...process.env, ...pinEnv },
     });
     child.unref();
   }
@@ -1357,7 +1340,7 @@ async function startWarmup(manual = false) {
       tools: [],
     }));
     const child = spawn(exe, ['warmup', ...warmupEngineArgs(modelPath), '--messages', payloadFile],
-      { stdio: 'ignore', windowsHide: true, env: { ...process.env, ...hostPinEnv() } });
+      { stdio: 'ignore', windowsHide: true });
     const job = { child, key, startedAt: Date.now(), ok: null };
     job.done = new Promise((resolve) => {
       const finish = (ok) => {
@@ -3577,31 +3560,9 @@ async function engineMenu() {
 // Self-update: replace the packaged seppi exe with the newest release's.
 // The running process keeps its old code until restarted — the rename-then-
 // copy swap is what makes replacing a live exe possible on Windows.
-async function cmdSelfUpdate() {
-  if (!IS_PACKAGED) {
-    console.log('Seppi runs from source here — self-update only applies to the packaged exe.');
-    return;
-  }
-  let rel;
-  try {
-    const r = await httpsGetJson('https://api.github.com/repos/Sait-t/seppi/releases/latest');
-    const zip = (Array.isArray(r.assets) ? r.assets : [])
-      .find((a) => a && /\.zip$/i.test(String(a.name || '')) && a.browser_download_url);
-    rel = { tag: String(r.tag_name || '').replace(/^v/, ''), zipUrl: zip ? zip.browser_download_url : '' };
-  } catch (e) {
-    console.error('Could not check GitHub releases: ' + e.message);
-    process.exitCode = 1;
-    return;
-  }
-  if (!rel.tag) { console.error('Release has no tag.'); process.exitCode = 1; return; }
-  if (versionAtLeast(VERSION, rel.tag)) { console.log(green(`seppi ${VERSION} is up to date.`)); return; }
-  if (!rel.zipUrl) { console.error('The latest release has no installer zip.'); process.exitCode = 1; return; }
-  if (!isTTY) { console.error('Non-interactive: self-update needs a terminal.'); process.exitCode = 1; return; }
-  const go = await pick(`Update seppi ${VERSION} → ${rel.tag}?`, [
-    { label: 'Download & install', description: 'replaces this exe; restart seppi afterwards', value: 'go' },
-    { label: 'Cancel', value: 'no' },
-  ], { current: 'go' });
-  if (go !== 'go') return;
+// Download a release zip and swap it in place of the running exe (shared by
+// "update" and "roll back"). Keeps the previous exe as .old-<version>.
+async function installSeppiRelease(rel) {
   const dlDir = path.join(CONFIG_DIR, 'update');
   fs.mkdirSync(dlDir, { recursive: true });
   const zipPath = path.join(dlDir, `seppi-${rel.tag}.zip`);
@@ -3611,16 +3572,16 @@ async function cmdSelfUpdate() {
   } catch (e) {
     console.error('Download failed: ' + e.message);
     process.exitCode = 1;
-    return;
+    return false;
   }
   const extractDir = path.join(dlDir, `seppi-${rel.tag}`);
   fs.mkdirSync(extractDir, { recursive: true });
   const r = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
     `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`],
     { stdio: 'inherit' });
-  if (r.status !== 0) { console.error('Extraction failed.'); process.exitCode = 1; return; }
+  if (r.status !== 0) { console.error('Extraction failed.'); process.exitCode = 1; return false; }
   const newExe = path.join(extractDir, 'seppi.exe');
-  if (!fs.existsSync(newExe)) { console.error('Archive did not contain seppi.exe.'); process.exitCode = 1; return; }
+  if (!fs.existsSync(newExe)) { console.error('Archive did not contain seppi.exe.'); process.exitCode = 1; return false; }
   const target = process.execPath;
   const backup = `${target}.old-${VERSION}`;
   try {
@@ -3630,12 +3591,77 @@ async function cmdSelfUpdate() {
     try { if (!fs.existsSync(target) && fs.existsSync(backup)) fs.renameSync(backup, target); } catch { /* leave as is */ }
     console.error('Install failed: ' + e.message);
     process.exitCode = 1;
-    return;
+    return false;
   }
   fs.rmSync(zipPath, { force: true });
   fs.rmSync(extractDir, { recursive: true, force: true });
-  console.log(green(`Updated seppi to ${rel.tag} (${target}). Restart seppi to use it.`));
-  console.log(dim(`Previous exe kept at ${backup}.`));
+  console.log(green(`Installed seppi ${rel.tag} (${target}). Restart seppi to use it.`));
+  console.log(dim(`Previous exe (${VERSION}) kept at ${backup}.`));
+  return true;
+}
+
+// Released versions, newest first — the rollback picker's source list.
+async function fetchSeppiReleases(limit = 12) {
+  const rs = await httpsGetJson(`https://api.github.com/repos/Sait-t/seppi/releases?per_page=${limit}`);
+  return (Array.isArray(rs) ? rs : []).map((r) => {
+    const zip = (Array.isArray(r.assets) ? r.assets : [])
+      .find((a) => a && /\.zip$/i.test(String(a.name || '')) && a.browser_download_url);
+    return {
+      tag: String(r.tag_name || '').replace(/^v/, ''),
+      zipUrl: zip ? zip.browser_download_url : '',
+      date: String(r.published_at || '').slice(0, 10),
+    };
+  }).filter((r) => r.tag);
+}
+
+async function pickSeppiVersion() {
+  let releases;
+  try {
+    releases = await fetchSeppiReleases();
+  } catch (e) {
+    console.error('Could not list releases: ' + e.message);
+    process.exitCode = 1;
+    return;
+  }
+  if (!releases.length) { console.error('No releases found.'); return; }
+  const items = releases.map((r) => ({
+    label: `v${r.tag}${r.tag === VERSION ? '  (installed)' : ''}`,
+    description: r.tag === VERSION ? 'this is the version you are running' : `${r.date || 'unknown date'} — install this version`,
+    value: r.tag,
+  }));
+  items.push({ label: 'Cancel', value: 'no' });
+  const chosen = await pick('Switch seppi version', items, { current: null });
+  if (!chosen || chosen === 'no') return;
+  if (chosen === VERSION) { console.log(`Already on ${VERSION}.`); return; }
+  const rel = releases.find((r) => r.tag === chosen);
+  if (!rel || !rel.zipUrl) { console.error('That release has no installer zip.'); process.exitCode = 1; return; }
+  await installSeppiRelease(rel);
+}
+
+async function cmdSelfUpdate() {
+  if (!IS_PACKAGED) {
+    console.log('Seppi runs from source here — self-update only applies to the packaged exe.');
+    return;
+  }
+  if (!isTTY) { console.error('Non-interactive: self-update needs a terminal.'); process.exitCode = 1; return; }
+  let rel = null;
+  try {
+    const r = await httpsGetJson('https://api.github.com/repos/Sait-t/seppi/releases/latest');
+    const zip = (Array.isArray(r.assets) ? r.assets : [])
+      .find((a) => a && /\.zip$/i.test(String(a.name || '')) && a.browser_download_url);
+    rel = { tag: String(r.tag_name || '').replace(/^v/, ''), zipUrl: zip ? zip.browser_download_url : '' };
+  } catch (e) {
+    console.error('Could not check GitHub releases: ' + e.message);
+  }
+  const updateAvail = !!(rel && rel.tag && rel.zipUrl && !versionAtLeast(VERSION, rel.tag));
+  const items = [];
+  if (updateAvail) items.push({ label: `Update to ${rel.tag}`, description: 'replaces this exe; restart seppi afterwards', value: 'update' });
+  else if (rel && rel.tag) items.push({ label: `Up to date (${VERSION})`, description: 'no newer release', value: 'none' });
+  items.push({ label: 'Roll back / switch version…', description: 'install any released version, older included', value: 'rollback' });
+  items.push({ label: 'Cancel', value: 'no' });
+  const act = await pick('seppi self-update', items, { current: updateAvail ? 'update' : 'rollback' });
+  if (act === 'update') { await installSeppiRelease(rel); return; }
+  if (act === 'rollback') await pickSeppiVersion();
 }
 
 // ---------------------------------------------------------------------------
@@ -3932,7 +3958,6 @@ async function cmdBench(argv, opts = {}) {
     const child = spawn(exe, args, {
       stdio: 'inherit',
       cwd: path.dirname(path.resolve(modelPath)),
-      env: { ...process.env, ...hostPinEnv() },
     });
     child.on('error', () => resolve(1));
     child.on('exit', (c) => resolve(c ?? 1));
