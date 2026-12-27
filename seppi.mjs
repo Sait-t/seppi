@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.1';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.2';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -125,6 +125,7 @@ const DEFAULTS = {
   minConfidence: '',  // min draft confidence (0..1)
   pleIo: '',          // PLE table IO: auto | ram | mmap | direct ('' = server auto)
   pleCache: '',       // PLE host-RAM cache (--ple-cache): '' omit | auto | off | size
+  pleSizeMiB: 0,      // learned: PLE table size in MiB (parsed from server.log)
   kvGrow: true,       // false passes --no-kv-grow (elastic KV growth)
   // Multi-model serving (seppia >= 0.8.3): path to a models.ini preset; '' =
   // single-model mode (positional MODEL).
@@ -640,6 +641,49 @@ function calcVramBudget() {
   } catch { return ''; }
 }
 
+// PLE table size in MiB, learned from the server log — the pin lines report it
+// ("PLE io=ram (UVA pinned 10.73 GiB" / "PLE UVA pin skipped (requested N MiB").
+// Re-parsed on every call so a model swap corrects itself; the cache is only a
+// fallback for when the log is unreadable.
+function pleSizeMiB() {
+  try {
+    const size = fs.statSync(LOG_FILE).size;
+    const len = Math.min(size, 512 * 1024);
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(LOG_FILE, 'r');
+    try { fs.readSync(fd, buf, 0, len, size - len); } finally { fs.closeSync(fd); }
+    const re = /PLE (?:io=ram \(UVA pinned|UVA pin skipped \(requested) ([\d.]+) (MiB|GiB)/g;
+    const text = buf.toString('utf8');
+    let m, miB = 0;
+    while ((m = re.exec(text)) !== null) {
+      miB = m[2] === 'GiB' ? Math.round(parseFloat(m[1]) * 1024) : Math.round(parseFloat(m[1]));
+    }
+    if (miB > 0) {
+      if (Number(config.pleSizeMiB) !== miB) { config.pleSizeMiB = miB; saveConfig(); }
+      return miB;
+    }
+  } catch { /* no log yet */ }
+  return Number(config.pleSizeMiB) > 0 ? Math.round(Number(config.pleSizeMiB)) : 0;
+}
+
+// The engine's moe-host 'auto' planner reserves nothing for the PLE pin that
+// follows it: with ple-io=ram the two pins compete for free RAM and the second
+// cudaHostRegister OOMs, which is a fatal startup check (load.cpp:2718). So
+// seppi computes the expert-tier budget itself — free RAM minus the PLE table
+// (learned from the log) minus a churn margin. Explicit sizes and 'off' always
+// win; with any other ple-io the engine degrades gracefully (staging/mmap) and
+// the configured value passes through untouched.
+function effectiveMoeHostBudget() {
+  const raw = String(config.moeHostBudget || '').trim();
+  if (raw && raw !== 'auto') return raw;
+  if (String(config.pleIo || '').trim() !== 'ram') return raw;
+  const freeMiB = Math.floor(os.freemem() / 1048576);
+  const pleMiB = pleSizeMiB() || 11264; // 11 GiB until the log teaches otherwise
+  const budgetMiB = freeMiB - pleMiB - 2048;
+  if (budgetMiB < 512) return 'off';
+  return `${(Math.floor(budgetMiB / 102.4) / 10).toFixed(1)}gb`;
+}
+
 // /v1/stats behind the API key — used to report the real vision state after
 // ready (the server decides at load time whether the tower fits).
 async function fetchStats(timeoutMs = 2500) {
@@ -791,7 +835,7 @@ function buildArgs(modelPath) {
     if (serverSupports('0.8.3')) {
       const spill = String(config.spillMode || '').trim();
       if (spill) args.push('--spill-mode', spill);
-      const moeHost = String(config.moeHostBudget || '').trim();
+      const moeHost = effectiveMoeHostBudget();
       if (moeHost) args.push('--moe-host-budget', moeHost);
       const draftTokens = Number(config.draftTokens) || 0;
       if (draftTokens > 0) args.push('--draft-tokens', String(draftTokens));
@@ -936,6 +980,15 @@ async function startServer() {
     console.log(yellow('warning: dflash2 selected but no drafter weights found next to the model'));
   }
   const args = buildArgs(modelPath);
+
+  // Surface the moe-host cap when ple-io=ram makes seppi override the engine's
+  // auto planner (which reserves nothing for the PLE pin).
+  const moeRaw = String(config.moeHostBudget || '').trim();
+  const moeEff = effectiveMoeHostBudget();
+  if (moeEff && moeEff !== moeRaw && String(config.pleIo || '').trim() === 'ram') {
+    if (moeEff === 'off') console.log(yellow('warning: free RAM cannot fit the PLE pin plus an expert tier — moe-host off; close apps if the server fails to pin PLE'));
+    else console.log(dim(`moe-host: expert tier capped at ${moeEff} — the engine's auto planner reserves nothing for the PLE pin`));
+  }
 
   const keyIdx = args.indexOf('--api-key-file');
   const keyShown = keyIdx >= 0 ? path.basename(args[keyIdx + 1]) + ' @ ' + path.dirname(args[keyIdx + 1]) : 'none';
@@ -1092,7 +1145,7 @@ function warmupEngineArgs(modelPath) {
   if (serverSupports('0.8.3')) {
     const spill = String(config.spillMode || '').trim();
     if (spill) args.push('--spill-mode', spill);
-    const moeHost = String(config.moeHostBudget || '').trim();
+    const moeHost = effectiveMoeHostBudget();
     if (moeHost) args.push('--moe-host-budget', moeHost);
     const draftTokens = Number(config.draftTokens) || 0;
     if (draftTokens > 0) args.push('--draft-tokens', String(draftTokens));
@@ -1816,7 +1869,7 @@ async function pickMoeHost() {
   const cur = String(config.moeHostBudget || '').trim();
   const v = await pick('MoE host budget', [
     { label: '(omit — server default)', description: 'planner decides how many expert layers stay in host RAM', value: '' },
-    { label: 'auto', description: 'explicit auto budget', value: 'auto' },
+    { label: 'auto', description: 'explicit auto budget (capped seppi-side when ple-io=ram so the PLE pin fits)', value: 'auto' },
     { label: 'off', description: 'no host backing — every expert layer must fit in VRAM', value: 'off' },
     { label: 'custom size…', description: 'cap pinned host RAM for experts, e.g. 8gb', value: '__custom__' },
   ], { current: config.moeHostBudget || '' });
@@ -1965,7 +2018,8 @@ async function generateModelsPreset() {
   else if (ehPreset === 'off') lines.push('embed-host = off');
   if (String(config.pleIo || '').trim()) lines.push(`ple-io = ${String(config.pleIo).trim()}`);
   if (String(config.pleCache || '').trim()) lines.push(`ple-cache = ${String(config.pleCache).trim()}`);
-  if (String(config.moeHostBudget || '').trim()) lines.push(`moe-host-budget = ${String(config.moeHostBudget).trim()}`);
+  const moeP = effectiveMoeHostBudget();
+  if (moeP) lines.push(`moe-host-budget = ${moeP}`);
   // Engine keys the preset loader honours but the old writer dropped — without
   // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
   const kvDiskP = String(config.kvDisk || '').trim();
@@ -2024,6 +2078,13 @@ function syncPresetFromConfig(iniPath) {
   }
   const star = sections.find((s) => s.name === '*');
   if (!star) return;
+  // Adopt a hand-edited ple-io so the rewrite below preserves it (and so the
+  // moe-host cap can see ram pinning).
+  if (!String(config.pleIo || '').trim()) {
+    const pleLine = star.lines.find((l) => /^\s*ple-io\s*=/.test(l));
+    const pleV = pleLine ? pleLine.split('=')[1].trim() : '';
+    if (pleV) { config.pleIo = pleV; saveConfig(); }
+  }
   const losLine = star.lines.find((l) => /^\s*load-on-startup\s*=/.test(l)) || '';
   const los = losLine.split('=')[1] ? losLine.split('=')[1].trim() : '';
   const lines = [];
@@ -2037,7 +2098,8 @@ function syncPresetFromConfig(iniPath) {
   else if (eh === 'off') lines.push('embed-host = off');
   if (String(config.pleIo || '').trim()) lines.push(`ple-io = ${String(config.pleIo).trim()}`);
   if (String(config.pleCache || '').trim()) lines.push(`ple-cache = ${String(config.pleCache).trim()}`);
-  if (String(config.moeHostBudget || '').trim()) lines.push(`moe-host-budget = ${String(config.moeHostBudget).trim()}`);
+  const moeP = effectiveMoeHostBudget();
+  if (moeP) lines.push(`moe-host-budget = ${moeP}`);
   const kvd = String(config.kvDisk || '').trim();
   if (kvd) lines.push(`kv-disk = ${kvd}`);
   const vrb = String(config.vramBudget || '').trim() || calcVramBudget();
