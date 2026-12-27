@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.5';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.6';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -98,6 +98,7 @@ const DEFAULTS = {
   // separate on purpose: picking a mode must never discard the weights path.
   vision: '',
   visionPath: '',
+  visionDir: '',       // folder scanned for mmproj weights (menu dropdown)
   visionQuant: '',
   vramBudget: '',
   // Host-RAM KV parking budget (--kv-host-budget). '' = off (fast path);
@@ -641,19 +642,62 @@ function effectiveQuant() {
   return vq ? (base ? `${base},vision=${vq}` : `vision=${vq}`) : base;
 }
 
-// mmproj weights: explicit setting first, then a scan of the model folder and
-// its parent (the engine only looks next to the model file itself).
+// All mmproj weight files visible to the vision menu: the configured vision
+// directory first (flat + one level of subdirs), then the model folder and its
+// parent (the engine only looks next to the model file itself).
+function listVisionCandidates() {
+  const out = [];
+  const seen = new Set();
+  const add = (p) => { if (!seen.has(p)) { seen.add(p); out.push(p); } };
+  const scan = (dir, nested) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isFile() && /^mmproj.*\.(gguf|safetensors)$/i.test(e.name)) add(p);
+      else if (e.isDirectory() && nested) {
+        try {
+          for (const f of fs.readdirSync(p)) {
+            if (/^mmproj.*\.(gguf|safetensors)$/i.test(f)) add(path.join(p, f));
+          }
+        } catch { /* unreadable subdir */ }
+      }
+    }
+  };
+  const vd = expand(String(config.visionDir || '').trim());
+  if (vd && fs.existsSync(vd)) scan(vd, true);
+  const dir = path.dirname(expand(String(config.modelPath || '')));
+  scan(dir, false);
+  scan(path.dirname(dir), false);
+  return out;
+}
+
+// mmproj weights: explicit setting first, then the candidate scan. An explicit
+// setting that is a DIRECTORY resolves to the mmproj file inside — the engine
+// takes weight files only ("no safetensors weights found" otherwise).
 function detectVisionWeights() {
   const cur = expand(String(config.visionPath || '').trim());
-  if (cur) return cur;
-  const dir = path.dirname(expand(String(config.modelPath || '')));
-  for (const d of [dir, path.dirname(dir)]) {
+  if (cur) {
     try {
-      const hit = fs.readdirSync(d).find((f) => /^mmproj.*\.(gguf|safetensors)$/i.test(f));
-      if (hit) return path.join(d, hit);
-    } catch { /* unreadable dir */ }
+      if (fs.statSync(cur).isDirectory()) {
+        const hits = [];
+        for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
+          if (e.isFile() && /^mmproj.*\.(gguf|safetensors)$/i.test(e.name)) hits.push(path.join(cur, e.name));
+          else if (e.isDirectory()) {
+            try {
+              for (const f of fs.readdirSync(path.join(cur, e.name))) {
+                if (/^mmproj.*\.(gguf|safetensors)$/i.test(f)) hits.push(path.join(cur, e.name, f));
+              }
+            } catch { /* unreadable subdir */ }
+          }
+        }
+        if (hits.length) return hits.sort()[0];
+      }
+    } catch { /* not a dir / missing */ }
+    return cur;
   }
-  return '';
+  const cands = listVisionCandidates();
+  return cands.length ? cands[0] : '';
 }
 
 // Auto VRAM cap: when vramBudget is unset, derive it from currently free VRAM
@@ -677,6 +721,24 @@ function calcVramBudget() {
     const gb = Math.floor(((freeMiB - reserveMiB) / 1024) * 10) / 10;
     return gb >= 12 ? `${gb}gb` : '';
   } catch { return ''; }
+}
+
+// An explicit vram-budget that leaves less than the vision tower's peak is the
+// engine's "VisionMode::dynamic needs X MiB peak VRAM, but only Y available"
+// refusal — calcVramBudget reserves that headroom, an explicit value didn't.
+// Mirror the same reserve against explicit budgets when vision isn't off.
+function effectiveVramBudget() {
+  const explicit = String(config.vramBudget || '').trim();
+  if (!explicit) return calcVramBudget();
+  const vm = String(config.vision || '').trim().toLowerCase();
+  if (vm === 'off') return explicit;
+  const m = explicit.match(/^([\d.]+)\s*gb$/i);
+  if (!m) return explicit;
+  const fmt = visionQuantSpec() || 'bf16';
+  const reserve = ['nvfp4', 'int4', 'w4a8'].includes(fmt) ? 0.4
+    : ['fp8', 'int8', 'mxfp8'].includes(fmt) ? 0.65 : 1.1;
+  const gb = Math.max(1, Math.floor((parseFloat(m[1]) - reserve) * 10) / 10);
+  return `${gb}gb`;
 }
 
 // PLE table size in MiB, learned from the server log — the pin lines report it
@@ -864,7 +926,7 @@ function buildArgs(modelPath) {
     const embedHost = config.embedHost === true ? 'on' : config.embedHost === false ? 'off' : String(config.embedHost || '');
     if (embedHost === 'on') args.push('--embed-host');
     else if (embedHost === 'off') args.push('--no-embed-host');
-    const vramB = String(config.vramBudget || '').trim() || calcVramBudget();
+    const vramB = effectiveVramBudget();
     if (vramB) args.push('--vram-budget', vramB);
     if (config.kvHostBudget) args.push('--kv-host-budget', config.kvHostBudget);
     if (config.kvDisk) args.push('--kv-disk', config.kvDisk);
@@ -1238,22 +1300,26 @@ function resolveWarmupModel() {
   return '';
 }
 
-// Fire-and-forget entry warmup. Skips when: warmup is off, dry run, a server
-// is already up, engine/model aren't installed (fresh install), kv-disk is
-// off (nowhere to park), the key is already parked, or an attempt <30 min
-// ago is in flight (its child may outlive the previous seppi).
-async function startEntryWarmup() {
+// Fire-and-forget entry warmup (auto mode: quiet skips).
+async function startEntryWarmup() { await startWarmup(false); }
+
+// Shared spawn path for entry warmup and the manual menu. Returns '' on
+// success or quiet auto-skip; for manual calls, a human-readable reason when
+// it can't/won't run. Auto mode also stays quiet when a recent attempt is
+// in flight (its child may outlive the previous seppi).
+async function startWarmup(manual = false) {
   try {
-    if (DRY_RUN || config.warmup === false) return;
-    if (await probeServer(800)) return;
+    if (!manual && (DRY_RUN || config.warmup === false)) return '';
+    if (await probeServer(800)) return manual ? 'a server is running — warmup needs the GPU exclusively' : '';
+    if (warmupJob) return manual ? 'a warmup is already running' : '';
     const exe = findSeppiaExe();
-    if (!exe) return;
-    if (String(config.kvDisk || '').trim() === 'off') return;
+    if (!exe) return manual ? 'seppia engine not installed (run `seppi update`)' : '';
+    if (String(config.kvDisk || '').trim() === 'off') return manual ? 'kv-disk is off — nowhere to park (enable KV disk parking first)' : '';
     const modelPath = resolveWarmupModel();
-    if (!modelPath) return;
+    if (!modelPath) return manual ? 'no model found — configure one first' : '';
     const key = warmupKeyFor(modelPath, exe);
-    if (config.warmupKey === key) return;
-    if (config.warmupPending === key && Date.now() - Number(config.warmupPendingAt || 0) < 30 * 60 * 1000) return;
+    if (config.warmupKey === key) return manual ? 'this prefix is already parked' : '';
+    if (!manual && config.warmupPending === key && Date.now() - Number(config.warmupPendingAt || 0) < 30 * 60 * 1000) return '';
     const payloadFile = path.join(CONFIG_DIR, 'warmup.json');
     fs.mkdirSync(CONFIG_DIR, { recursive: true });
     fs.writeFileSync(payloadFile, JSON.stringify({
@@ -1282,12 +1348,44 @@ async function startEntryWarmup() {
     config.warmupPendingAt = Date.now();
     saveConfig();
     console.log(cyan('⏳ Warming up KV prefix in the background (one-time per config change)…'));
-  } catch { /* warmup must never break startup */ }
+    return '';
+  } catch (e) {
+    return manual ? `warmup failed: ${e && e.message ? e.message : e}` : '';
+  }
 }
 
-// Serialize the GPU: block until an in-flight entry warmup exits. The engine's
-// progress isn't observable (stdio ignored), so the bar is an asymptotic time
-// estimate, capped at 99% until the real exit arrives.
+function cancelWarmup() {
+  const job = warmupJob;
+  if (!job) return;
+  try { job.child.kill(); } catch { /* already gone */ }
+  if (config.warmupPending === job.key) { config.warmupPending = ''; config.warmupPendingAt = 0; }
+  warmupJob = null;
+  try { saveConfig(); } catch { /* config unwritable */ }
+  console.log(yellow('warmup cancelled'));
+}
+
+async function warmupMenu() {
+  for (;;) {
+    const running = !!warmupJob;
+    const act = await pick('KV warmup', [
+      running
+        ? { label: 'Cancel running warmup', description: 'proceed without the parked prefix', value: 'cancel' }
+        : { label: 'Start warmup now', description: config.warmupKey ? 'a prefix is already parked for the current config' : 'park the agent prefix on NVMe', value: 'start' },
+      { label: 'Restart warmup', description: 'cancel and re-park from scratch', value: 'restart' },
+      { label: 'Back', value: 'back' },
+    ], { current: null });
+    if (!act || act === 'back') return;
+    if (act === 'cancel') { cancelWarmup(); continue; }
+    if (act === 'restart') cancelWarmup();
+    const why = await startWarmup(true);
+    if (why) console.log(yellow(why));
+  }
+}
+
+// Serialize the GPU: block until an in-flight warmup exits. Esc/c/x cancels
+// (the child is killed and startup proceeds without the parked prefix). The
+// bar is an asymptotic time estimate — the engine's progress isn't observable
+// through stdio:'ignore' — capped at 99% until the real exit arrives.
 async function waitForWarmup(what = 'server start') {
   const job = warmupJob;
   if (!job) return;
@@ -1299,13 +1397,37 @@ async function waitForWarmup(what = 'server start') {
       const pct = Math.min(99, Math.round(100 * (1 - Math.exp(-el / 40))));
       const filled = Math.round((pct / 100) * BAR);
       process.stdout.write('\r\x1b[K⏳ warmup ' + '█'.repeat(filled) + '░'.repeat(BAR - filled)
-        + ' ' + String(pct).padStart(3) + '%  (' + Math.round(el) + 's — ' + what + ' deferred)');
+        + ' ' + String(pct).padStart(3) + '%  (' + Math.round(el) + 's — ' + what + ' deferred, Esc cancels)');
     };
     line();
     const iv = setInterval(line, 250);
-    await job.done;
+    let onKey = null;
+    const cancelP = new Promise((res) => {
+      ensureKeypress();
+      process.stdin.setRawMode(true);
+      process.stdin.resume();
+      onKey = (_s, key) => {
+        if (key && (key.name === 'escape' || key.name === 'c' || key.name === 'x')) res(true);
+      };
+      process.stdin.on('keypress', onKey);
+    });
+    const cancelled = await Promise.race([cancelP, job.done.then(() => false)]);
     clearInterval(iv);
+    if (onKey) {
+      process.stdin.removeListener('keypress', onKey);
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+    }
     process.stdout.write('\r\x1b[K');
+    if (cancelled) {
+      clearTimeout(killT);
+      try { job.child.kill(); } catch { /* already gone */ }
+      if (config.warmupPending === job.key) { config.warmupPending = ''; config.warmupPendingAt = 0; }
+      warmupJob = null;
+      try { saveConfig(); } catch { /* config unwritable */ }
+      console.log(yellow('warmup cancelled — ' + what + ' proceeding without the parked prefix'));
+      return;
+    }
   } else {
     console.log('warmup in progress — ' + what + ' deferred until it finishes');
     await job.done;
@@ -1914,19 +2036,32 @@ async function pickVision() {
   saveConfig();
   // Weights are a separate setting: picking a mode above must never wipe them.
   const cur = String(config.visionPath || '');
-  const act = await pick('Vision weights (mmproj)', [
-    { label: cur ? path.basename(cur) : '(none set)', description: cur || 'server looks for mmproj next to the model', value: 'keep' },
-    { label: 'Set path…', description: 'mmproj-*.gguf or safetensors dir (--vision-path)', value: 'set' },
+  const cands = listVisionCandidates();
+  const items = [
+    { label: cur ? path.basename(cur) : '(auto)', description: cur || (cands.length ? `first found: ${path.basename(cands[0])}` : 'nothing found — set a vision dir'), value: 'keep' },
+  ];
+  for (const p of cands.slice(0, 12)) items.push({ label: path.basename(p), description: p, value: p });
+  items.push(
+    { label: 'Vision dir…', description: 'folder to scan for mmproj weights (one level of subdirs)', value: '__dir__' },
+    { label: 'Set path manually…', description: 'exact mmproj file (gguf/safetensors)', value: 'set' },
     { label: 'Clear', description: "don't pass --vision-path", value: 'clear' },
-  ], { current: null });
+  );
+  const act = await pick('Vision weights (mmproj)', items, { current: cands.includes(cur) ? cur : null });
   if (act === undefined) return;
-  if (act === 'set') {
+  if (act === '__dir__') {
+    const t = await promptText('Vision model directory (empty = off):', String(config.visionDir || ''),
+      (x) => (!x || fs.existsSync(expand(x))) ? null : 'directory not found');
+    if (t === undefined) return;
+    config.visionDir = t ? expand(t) : '';
+  } else if (act === 'set') {
     const t = await promptText('mmproj path (empty = omit --vision-path):', cur,
       (x) => (!x || fs.existsSync(expand(x))) ? null : 'path not found');
     if (t === undefined) return;
     config.visionPath = t ? expand(t) : '';
   } else if (act === 'clear') {
     config.visionPath = '';
+  } else if (act !== 'keep') {
+    config.visionPath = act; // picked a candidate file from the dropdown
   }
   saveConfig();
 }
@@ -2140,7 +2275,7 @@ async function generateModelsPreset() {
   // kv-disk the KV auto-fit eats all VRAM and the vision tower can't load.
   const kvDiskP = String(config.kvDisk || '').trim();
   if (kvDiskP) lines.push(`kv-disk = ${kvDiskP}`);
-  const vramBP = String(config.vramBudget || '').trim() || calcVramBudget();
+  const vramBP = effectiveVramBudget();
   if (vramBP) lines.push(`vram-budget = ${vramBP}`);
   const kvHostP = String(config.kvHostBudget || '').trim();
   if (kvHostP) lines.push(`kv-host-budget = ${kvHostP}`);
@@ -2218,7 +2353,7 @@ function syncPresetFromConfig(iniPath) {
   if (moeP) lines.push(`moe-host-budget = ${moeP}`);
   const kvd = String(config.kvDisk || '').trim();
   if (kvd) lines.push(`kv-disk = ${kvd}`);
-  const vrb = String(config.vramBudget || '').trim() || calcVramBudget();
+  const vrb = effectiveVramBudget();
   if (vrb) lines.push(`vram-budget = ${vrb}`);
   const khb = String(config.kvHostBudget || '').trim();
   if (khb) lines.push(`kv-host-budget = ${khb}`);
@@ -2409,7 +2544,7 @@ const PRESET_FILE = path.join(CONFIG_DIR, 'presets.json');
 
 const PRESET_KEYS = [
   'modelPath', 'drafter', 'drafterPath', 'contextSize', 'quant',
-  'vision', 'visionPath', 'visionQuant', 'embedHost',
+  'vision', 'visionDir', 'visionPath', 'visionQuant', 'embedHost',
   'kvHostBudget', 'kvDisk', 'prefillChunk', 'warmup',
   'spillMode', 'moeHostBudget', 'draftTokens', 'minConfidence',
   'pleIo', 'pleCache', 'kvGrow', 'vramBudget',
@@ -3887,6 +4022,11 @@ async function main() {
           value: 'selfupdate',
         },
         { label: 'Bench current setup…', description: 'throughput run; the result is saved next to a preset', value: 'bench' },
+        {
+          label: 'KV warmup…',
+          get description() { return warmupJob ? 'running — cancel/restart' : (config.warmupKey ? 'prefix parked' : 'start / cancel / restart'); },
+          value: 'warmup',
+        },
         { label: 'Change settings…', value: 'config' },
         { label: 'Exit', value: 'quit' },
       ], {});
@@ -3896,6 +4036,7 @@ async function main() {
       if (action === 'selfupdate') { await cmdSelfUpdate(); continue; }
       if (action === 'config') { await cmdConfig(); continue; }
       if (action === 'bench') { await benchCurrentSetup(); continue; }
+      if (action === 'warmup') { await warmupMenu(); continue; }
       break;
     }
   }
@@ -3940,6 +4081,11 @@ async function serverControlMenu(quiet) {
       { label: 'Presets…', description: config.activePreset ? `current: ${config.activePreset} — apply to restart the server` : 'save / apply / bench setups', value: 'presets' },
       { label: 'Seppia engine', get description() { return engineLine(); }, value: 'engine' },
       { label: 'Seppi self-update', get description() { return seppiSelfLine(); }, value: 'selfupdate' },
+      {
+        label: 'KV warmup…',
+        get description() { return warmupJob ? 'running — cancel/restart' : (config.warmupKey ? 'prefix parked' : 'start / cancel / restart'); },
+        value: 'warmup',
+      },
       { label: 'Adjust settings & restart', description: 'change context size, drafter, … and apply to the running server', value: 'adjust' },
       { label: 'Restart server', description: 'stop and start again with current settings', value: 'restart' },
       { label: 'Stop server', description: 'shut it down and exit', value: 'stop' },
@@ -3951,6 +4097,7 @@ async function serverControlMenu(quiet) {
     if (action === 'presets') { if (await cmdPresets()) return; continue; }
     if (action === 'engine') { await engineMenu(); continue; }
     if (action === 'selfupdate') { await cmdSelfUpdate(); continue; }
+    if (action === 'warmup') { await warmupMenu(); continue; }
     if (action === 'cli') {
       if (quiet) return;
       await launchAiCli(); // stops the server on exit when configured
