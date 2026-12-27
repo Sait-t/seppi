@@ -29,7 +29,7 @@ import readline from 'node:readline';
 const IS_WIN = process.platform === 'win32';
 // Shown by `seppi -v`. build-exe.mjs injects PKG_VERSION (from package.json)
 // at bundle time, so the exe can never drift from package.json.
-const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.2';
+const VERSION = typeof PKG_VERSION !== 'undefined' ? PKG_VERSION : '1.10.3';
 let DRY_RUN = false;
 // Non-persistent context override for this process only (VRAM-fallback path).
 // 0 = use config.contextSize. Never written to config.json.
@@ -103,9 +103,10 @@ const DEFAULTS = {
   // Host-RAM KV parking budget (--kv-host-budget). '' = off (fast path);
   // 'auto' or a size like '8gb' lets the KV cache exceed VRAM over PCIe.
   kvHostBudget: '',
-  // NVMe KV parking (--kv-disk). Warmup parks the warm prefix on disk, so
-  // this must be on: 'auto' uses the default dir (~/.cache/seppia/kv);
-  // '' = off, which makes warmup's park step fail.
+  // NVMe KV parking (--kv-disk). Omitting the flag does NOT disable parking —
+  // the engine defaults to auto — so 'off' is a real value passed through.
+  // Warmup parks the warm prefix on disk, so 'off' also makes warmup's park
+  // step fail. '' is legacy (<= 1.10.2 menu 'off') and migrates to 'off'.
   kvDisk: 'auto',
   // Tokens per prefill chunk (--prefill-chunk). A single image must fit in one
   // chunk; the server default (2048) is below the --image-max-tokens gate
@@ -152,6 +153,9 @@ function loadConfig() {
     // <= 1.8.x stored embedHost as a boolean; it is now 'auto'|'on'|'off'.
     if (config.embedHost === true) config.embedHost = 'on';
     else if (config.embedHost === false) config.embedHost = 'off';
+    // <= 1.10.2 stored the menu's 'off' as '' and omitted --kv-disk, which the
+    // engine reads as auto (parking ON). Migrate the intent to the real value.
+    if (config.kvDisk === '') config.kvDisk = 'off';
     // <= 1.7.3 stored the vision mode and the mmproj path in one field, so
     // picking a mode wiped the path (and vice versa). Split them apart.
     if (config.vision && !VISION_MODES.has(config.vision)) {
@@ -1887,7 +1891,7 @@ async function pickMoeHost() {
 async function pickKvDisk() {
   const current = String(config.kvDisk || '');
   const items = [
-    { label: 'off', description: "don't pass --kv-disk — warmup's park step will fail", value: '' },
+    { label: 'off', description: 'kv-disk = off — parked KV dies with the server; warmup park step fails', value: 'off' },
     { label: 'auto', description: 'default NVMe dir (~/.cache/seppia/kv)', value: 'auto' },
     { label: 'manual…', description: 'custom dir, off, or auto', value: '__manual__' },
   ];
