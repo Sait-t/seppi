@@ -116,8 +116,10 @@ const DEFAULTS = {
   // Park the agent's warm prefix on NVMe when seppi starts (entry warmup —
   // before the server, since warmup needs exclusive GPU). false disables it.
   warmup: true,
-  // LoRA: loraDir is scanned for adapters; loraAdapters lists explicit paths
-  // (each may carry a :scale suffix, e.g. C:\models\adapters\mylora.gguf:0.8).
+  // LoRA: loraAdapters is the enabled list (the only thing passed to the
+  // engine as --lora, each entry may carry a :scale suffix, e.g.
+  // C:\models\adapters\mylora.gguf:0.8); loraDir is just the folder the
+  // picker scans and remembers.
   loraDir: '',
   loraAdapters: [],
   extraArgs: '',
@@ -168,6 +170,14 @@ function loadConfig() {
     if (config.visionDir) {
       config.visionDirs = [expand(String(config.visionDir))];
       delete config.visionDir;
+    }
+    // <= 1.10.8 passed every adapter found in loraDir PLUS the loraAdapters
+    // list — duplicates when both covered the same file, and no way to switch
+    // one off. loraAdapters is now the single source of truth; seed it from
+    // loraDir once so existing setups keep running the adapters they had.
+    if ((!config.loraAdapters || !config.loraAdapters.length) && config.loraDir) {
+      const dir = expand(String(config.loraDir));
+      try { if (fs.existsSync(dir)) config.loraAdapters = listLoraAdapters(dir); } catch { /* ignore */ }
     }
   } catch { /* first run: use defaults */ }
 }
@@ -481,6 +491,9 @@ function listModels() {
       // A folder that is itself one of the scan roots holds models, it isn't
       // one — its entries get picked up when that root is scanned.
       if (rootPaths.includes(path.resolve(dir).toLowerCase())) continue;
+      // Adapter shelves (the LoRA folder, or any folder of *-LoRA.gguf files)
+      // are not models — they belong to the LoRA picker, not the model list.
+      if (isLoraShelf(dir)) continue;
       let found = scanModelFiles(dir);
       let fileDir = dir;
       if (!found.gguf && !found.safetensors) {
@@ -605,6 +618,60 @@ function listLoraAdapters(dir) {
     if (e.isDirectory() && fs.existsSync(path.join(full, 'adapter_config.json'))) out.push(full);
   }
   return out;
+}
+
+// Adapter entries may carry a :scale suffix (mylora.gguf:0.8). Split it off so
+// display and dedupe compare the file, not the scale. Drive letters are safe:
+// 'C:\...' has no digit right after the colon.
+function loraSplitScale(entry) {
+  const m = /^(.*?):(\d+(?:\.\d+)?)$/.exec(String(entry).trim());
+  return m ? { path: m[1], scale: m[2] } : { path: String(entry).trim(), scale: '' };
+}
+
+// Dedupe key for adapter entries — case-insensitive on Windows only.
+function loraDedupeKey(entry) {
+  let k = loraSplitScale(entry).path.replace(/\//g, '\\');
+  if (process.platform === 'win32') k = k.toLowerCase();
+  return k;
+}
+
+// The enabled adapters as flat --lora args. loraAdapters is the single source
+// of truth (loraDir is only the folder the picker scans); duplicates collapse.
+function loraArgs() {
+  const out = [];
+  const seen = new Set();
+  for (const entry of config.loraAdapters || []) {
+    const p = expand(String(entry).trim());
+    if (!p) continue;
+    const key = loraDedupeKey(p);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push('--lora', p);
+  }
+  return out;
+}
+
+// One-line summary of the enabled adapters for menu descriptions.
+function loraSummary() {
+  const list = (config.loraAdapters || []).map((s) => String(s).trim()).filter(Boolean);
+  if (!list.length) return '(none)';
+  const names = list.map((p) => path.basename(loraSplitScale(p).path));
+  if (names.length <= 2) return names.join(', ');
+  return `${names.length} adapters: ${names.slice(0, 2).join(', ')}…`;
+}
+
+// True when a directory is an adapter shelf, not a model: it IS the configured
+// loraDir, or every .gguf in it is named like an adapter (…-LoRA.gguf). Keeps
+// shelves out of the model picker and the models.ini preset generator.
+function isLoraShelf(dir) {
+  const loraDir = expand(String(config.loraDir || ''));
+  if (loraDir) {
+    const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+    try { if (norm(loraDir) === norm(dir)) return true; } catch { /* ignore */ }
+  }
+  let ggufs = [];
+  try { ggufs = fs.readdirSync(dir).filter((f) => /\.gguf$/i.test(f)); } catch { return false; }
+  return ggufs.length > 0 && ggufs.every((f) => /lora/i.test(f));
 }
 
 function probeServer(timeoutMs = 1500) {
@@ -956,13 +1023,10 @@ function buildArgs(modelPath) {
     }
     const pleIo = String(config.pleIo || '').trim();
     if (pleIo) args.push('--ple-io', pleIo);
-    const loraDir = expand(String(config.loraDir || ''));
-    if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
-    for (const entry of config.loraAdapters || []) {
-      const p = expand(String(entry).trim());
-      if (p) args.push('--lora', p);
-    }
   }
+  // LoRA folds into the weights at load, so it goes on the command line in
+  // both modes — the engine accepts --lora alongside --models-preset.
+  args.push(...loraArgs());
   args.push('--port', String(config.port));
   const keyFile = resolveApiKey(modelPath);
   if (keyFile) args.push('--api-key-file', keyFile);
@@ -1267,12 +1331,7 @@ function warmupEngineArgs(modelPath) {
   }
   const pleIo = String(config.pleIo || '').trim();
   if (pleIo) args.push('--ple-io', pleIo);
-  const loraDir = expand(String(config.loraDir || ''));
-  if (loraDir) for (const a of listLoraAdapters(loraDir)) args.push('--lora', a);
-  for (const entry of config.loraAdapters || []) {
-    const p = expand(String(entry).trim());
-    if (p) args.push('--lora', p);
-  }
+  args.push(...loraArgs());
   return args;
 }
 
@@ -2191,42 +2250,58 @@ async function pickKvDisk() {
   saveConfig();
 }
 
+// LoRA manager: one list of every adapter seppi knows — the ones already
+// enabled plus everything found in the scan folder — toggled with Enter. The
+// enabled set is config.loraAdapters (single source of truth for server args);
+// config.loraDir is only remembered as "where to look", so reopening this menu
+// never asks for the folder path again.
 async function pickLora() {
-  const mode = await pick('LoRA', [
-    { label: 'pick a folder of adapters', description: 'scan folder for *.gguf / *.safetensors / PEFT dirs', value: 'folder' },
-    { label: 'type adapter paths…', description: 'comma-separated (append :scale)', value: 'paths' },
-    { label: 'clear all adapters', description: 'stop passing --lora', value: 'clear' },
-    { label: 'back', value: '__back__' },
-  ]);
-  if (mode === '__back__' || mode === undefined) return;
-  if (mode === 'clear') { config.loraAdapters = []; saveConfig(); return; }
-  if (mode === 'paths') {
-    const t = await promptText('LoRA paths, comma-separated (optional :scale):', (config.loraAdapters || []).join(', '));
-    if (t === undefined) return;
-    config.loraAdapters = t.split(',').map((s) => s.trim()).filter(Boolean);
-    saveConfig();
-    return;
-  }
-  const dir = await promptText('LoRA folder:', config.loraDir || '', (x) => (fs.existsSync(x) ? null : 'folder not found'));
-  if (dir === undefined || dir === null) return;
-  config.loraDir = dir;
-  const found = listLoraAdapters(dir);
-  if (!found.length) { console.log('No adapters found in that folder.'); return; }
-  // toggle-style multi-select: pick adds/removes until user chooses Done
-  const chosen = [...(config.loraAdapters || [])];
+  let chosen = (config.loraAdapters || []).map((s) => String(s).trim()).filter(Boolean);
+  let cursorAt = null;
   for (;;) {
-    const items = found.map((f) => ({
-      label: `${chosen.includes(f) ? '[x] ' : '[ ] '}${path.basename(f)}`,
-      value: f,
-    }));
-    items.push({ label: 'Done', description: `save ${chosen.length} adapter(s)`, value: '__done__' });
-    const sel = await pick(`Adapters in ${path.basename(dir)} (toggle, then Done)`, items, { clearScreen: true });
-    if (sel === undefined || sel === '__done__') break;
-    if (chosen.includes(sel)) chosen.splice(chosen.indexOf(sel), 1);
-    else chosen.push(sel);
+    const dir = expand(String(config.loraDir || ''));
+    const found = dir && fs.existsSync(dir) ? listLoraAdapters(dir) : [];
+    const known = [...chosen];
+    for (const f of found) if (!known.some((e) => loraDedupeKey(e) === loraDedupeKey(f))) known.push(f);
+    const items = known.map((p) => {
+      const { path: file, scale } = loraSplitScale(p);
+      const on = chosen.some((e) => loraDedupeKey(e) === loraDedupeKey(p));
+      return {
+        label: `${on ? '[x] ' : '[ ] '}${path.basename(file)}`,
+        description: `${path.dirname(file)}${scale ? `  ·  scale ${scale}` : ''}`,
+        value: p,
+        color: on ? 'green' : undefined,
+      };
+    });
+    items.push({ label: 'Scan a different folder…', description: dir || 'no folder set yet', value: '__folder__' });
+    items.push({ label: 'Type adapter paths…', description: 'comma-separated, optional :scale', value: '__paths__' });
+    items.push({ label: 'Done', description: `save — ${chosen.length} adapter(s) enabled`, value: '__done__' });
+    const sel = await pick('LoRA adapters — Enter toggles', items, { current: cursorAt });
+    cursorAt = null;
+    if (sel === undefined) return; // Ctrl-C: keep the saved selection
+    if (sel === '__done__') {
+      config.loraAdapters = chosen;
+      saveConfig();
+      return;
+    }
+    if (sel === '__folder__') {
+      const d = await promptText('LoRA folder:', dir, (x) => (fs.existsSync(x) ? null : 'folder not found'));
+      if (d !== undefined) config.loraDir = d;
+      continue;
+    }
+    if (sel === '__paths__') {
+      const t = await promptText('LoRA paths, comma-separated (optional :scale):', chosen.join(', '));
+      if (t !== undefined) chosen = t.split(',').map((s) => s.trim()).filter(Boolean);
+      continue;
+    }
+    // adapter item: toggle it, keep the cursor on it for the next redraw
+    if (chosen.some((e) => loraDedupeKey(e) === loraDedupeKey(sel))) {
+      chosen = chosen.filter((e) => loraDedupeKey(e) !== loraDedupeKey(sel));
+    } else {
+      chosen.push(sel);
+    }
+    cursorAt = sel;
   }
-  config.loraAdapters = chosen;
-  saveConfig();
 }
 
 async function pickPort() {
@@ -2517,7 +2592,7 @@ async function pickAdvanced() {
     { label: 'Max loaded models', description: String(Number(config.maxLoadedModels) || 1), value: 'mlm' },
     { label: 'Queue timeout (s)', description: `cold-swap headroom: ${Number(config.queueTimeoutS) || 0}`, value: 'qts' },
     { label: 'Draft tuning', description: `${Number(config.draftTokens) || 'auto'} tokens · confidence ${config.minConfidence || 'auto'}`, value: 'draft' },
-    { label: 'LoRA adapters', description: (config.loraAdapters || []).length ? (config.loraAdapters || []).join(', ') : (config.loraDir ? config.loraDir : '(none)'), value: 'lora' },
+    { label: 'LoRA adapters', description: loraSummary(), value: 'lora' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
     { label: 'Model search folders', description: (config.modelFolders || []).join(', ') || defaultModelRoots().join(', '), value: 'folders' },
     { label: 'Back', value: '__back__' },
