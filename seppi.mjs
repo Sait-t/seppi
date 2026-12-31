@@ -883,6 +883,55 @@ async function fetchStats(timeoutMs = 2500) {
   });
 }
 
+// Best-effort POST to an /admin route with the API key; true on HTTP 2xx.
+async function adminPost(routePath, body) {
+  return new Promise((resolve) => {
+    let payload = '{}';
+    try { payload = JSON.stringify(body); } catch { /* keep {} */ }
+    const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) };
+    try {
+      const kp = expand(String(config.apiKeyPath || '').trim());
+      if (kp && fs.existsSync(kp)) {
+        const k = fs.readFileSync(kp, 'utf8').trim();
+        if (k) headers.Authorization = `Bearer ${k}`;
+      }
+    } catch { /* no key file */ }
+    const req = http.request({ host: '127.0.0.1', port: config.port, path: routePath, method: 'POST', timeout: 15000, headers }, (res) => {
+      res.resume();
+      resolve(res.statusCode >= 200 && res.statusCode < 300);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.end(payload);
+  });
+}
+
+// Flip one adapter on a running server (only works when the server was
+// started with --lora-dir). Best effort: reports through noteBox so the open
+// LoRA menu can repaint via pokeUi() without a keypress.
+async function hotSwapLora(entry, enable, noteBox) {
+  const { path: file, scale } = loraSplitScale(entry);
+  const id = path.basename(file).replace(/\.(gguf|safetensors)$/i, '');
+  if (!(await probeServer(600))) {
+    noteBox.text = `${id} saved — applies on next server start`;
+    pokeUi();
+    return;
+  }
+  let p = file;
+  const dir = expand(String(config.loraDir || ''));
+  if (dir) {
+    const rp = path.resolve(p), rd = path.resolve(dir);
+    if (rp.toLowerCase().startsWith(rd.toLowerCase() + path.sep)) p = path.relative(dir, p); // jailed: relative to --lora-dir
+  }
+  const ok = enable
+    ? await adminPost('/admin/lora/load', { adapter_id: id, path: p, strength: Number(scale) || 1 })
+    : await adminPost('/admin/lora/unload', { adapter_id: id });
+  noteBox.text = ok
+    ? (enable ? `${id} loaded on the running server` : `${id} unloaded on the running server`)
+    : `${id} saved — restart the server to apply`;
+  pokeUi();
+}
+
 async function showVisionState() {
   const st = await fetchStats();
   if (!st || typeof st.has_vision !== 'boolean') return;
@@ -1026,7 +1075,11 @@ function buildArgs(modelPath) {
   }
   // LoRA folds into the weights at load, so it goes on the command line in
   // both modes — the engine accepts --lora alongside --models-preset.
+  // --lora-dir also arms the engine's /admin/lora/load|unload routes so
+  // seppi can hot-swap adapters on a running server.
   args.push(...loraArgs());
+  const loraDirArg = expand(String(config.loraDir || ''));
+  if (loraDirArg && serverSupports('0.8.3')) args.push('--lora-dir', loraDirArg);
   args.push('--port', String(config.port));
   const keyFile = resolveApiKey(modelPath);
   if (keyFile) args.push('--api-key-file', keyFile);
@@ -1332,6 +1385,8 @@ function warmupEngineArgs(modelPath) {
   const pleIo = String(config.pleIo || '').trim();
   if (pleIo) args.push('--ple-io', pleIo);
   args.push(...loraArgs());
+  const warmLoraDir = expand(String(config.loraDir || ''));
+  if (warmLoraDir && serverSupports('0.8.3')) args.push('--lora-dir', warmLoraDir);
   return args;
 }
 
@@ -2251,16 +2306,18 @@ async function pickKvDisk() {
 }
 
 // LoRA manager: one list of every adapter seppi knows — the ones already
-// enabled plus everything found in the scan folder — toggled with Enter. The
-// enabled set is config.loraAdapters (single source of truth for server args);
-// config.loraDir is only remembered as "where to look", so reopening this menu
-// never asks for the folder path again.
+// enabled plus everything found in the scan folder. Enter toggles and saves
+// IMMEDIATELY (no Done step), so adapters are live in the config the moment
+// you flip them. config.loraAdapters is the single source of truth for server
+// args; config.loraDir is only remembered as "where to look", so reopening
+// this menu never asks for the folder path again.
 async function pickLora() {
-  let chosen = (config.loraAdapters || []).map((s) => String(s).trim()).filter(Boolean);
   let cursorAt = null;
+  const noteBox = { text: '' };
   for (;;) {
     const dir = expand(String(config.loraDir || ''));
     const found = dir && fs.existsSync(dir) ? listLoraAdapters(dir) : [];
+    const chosen = (config.loraAdapters || []).map((s) => String(s).trim()).filter(Boolean);
     const known = [...chosen];
     for (const f of found) if (!known.some((e) => loraDedupeKey(e) === loraDedupeKey(f))) known.push(f);
     const items = known.map((p) => {
@@ -2275,32 +2332,34 @@ async function pickLora() {
     });
     items.push({ label: 'Scan a different folder…', description: dir || 'no folder set yet', value: '__folder__' });
     items.push({ label: 'Type adapter paths…', description: 'comma-separated, optional :scale', value: '__paths__' });
-    items.push({ label: 'Done', description: `save — ${chosen.length} adapter(s) enabled`, value: '__done__' });
-    const sel = await pick('LoRA adapters — Enter toggles', items, { current: cursorAt });
+    items.push({ label: 'Back', description: chosen.length ? `${chosen.length} enabled — saved` : 'nothing enabled', value: '__back__' });
+    const sel = await pick(`LoRA adapters — ${chosen.length} enabled · Enter toggles instantly`, items, { current: cursorAt, get footer() { return noteBox.text; } });
     cursorAt = null;
-    if (sel === undefined) return; // Ctrl-C: keep the saved selection
-    if (sel === '__done__') {
-      config.loraAdapters = chosen;
-      saveConfig();
-      return;
-    }
+    if (sel === undefined || sel === '__back__') return;
     if (sel === '__folder__') {
       const d = await promptText('LoRA folder:', dir, (x) => (fs.existsSync(x) ? null : 'folder not found'));
-      if (d !== undefined) config.loraDir = d;
+      if (d !== undefined) { config.loraDir = d; saveConfig(); }
       continue;
     }
     if (sel === '__paths__') {
       const t = await promptText('LoRA paths, comma-separated (optional :scale):', chosen.join(', '));
-      if (t !== undefined) chosen = t.split(',').map((s) => s.trim()).filter(Boolean);
+      if (t !== undefined) {
+        config.loraAdapters = t.split(',').map((s) => s.trim()).filter(Boolean);
+        saveConfig();
+      }
       continue;
     }
-    // adapter item: toggle it, keep the cursor on it for the next redraw
-    if (chosen.some((e) => loraDedupeKey(e) === loraDedupeKey(sel))) {
-      chosen = chosen.filter((e) => loraDedupeKey(e) !== loraDedupeKey(sel));
-    } else {
-      chosen.push(sel);
-    }
+    // adapter item: flip it and save right away, then hot-swap it on a
+    // running server (best effort — needs the server started with --lora-dir)
+    const nowOn = !chosen.some((e) => loraDedupeKey(e) === loraDedupeKey(sel));
+    const next = nowOn
+      ? [...chosen, sel]
+      : chosen.filter((e) => loraDedupeKey(e) !== loraDedupeKey(sel));
+    config.loraAdapters = next;
+    saveConfig();
     cursorAt = sel;
+    noteBox.text = '';
+    void hotSwapLora(sel, nowOn, noteBox);
   }
 }
 
@@ -2592,7 +2651,6 @@ async function pickAdvanced() {
     { label: 'Max loaded models', description: String(Number(config.maxLoadedModels) || 1), value: 'mlm' },
     { label: 'Queue timeout (s)', description: `cold-swap headroom: ${Number(config.queueTimeoutS) || 0}`, value: 'qts' },
     { label: 'Draft tuning', description: `${Number(config.draftTokens) || 'auto'} tokens · confidence ${config.minConfidence || 'auto'}`, value: 'draft' },
-    { label: 'LoRA adapters', description: loraSummary(), value: 'lora' },
     { label: 'Extra args', description: config.extraArgs || '(none)', value: 'extra' },
     { label: 'Model search folders', description: (config.modelFolders || []).join(', ') || defaultModelRoots().join(', '), value: 'folders' },
     { label: 'Back', value: '__back__' },
@@ -2630,8 +2688,6 @@ async function pickAdvanced() {
   } else if (action === 'kvgrow') {
     config.kvGrow = config.kvGrow === false;
     saveConfig();
-  } else if (action === 'lora') {
-    await pickLora();
   } else if (action === 'extra') {
     const t = await promptText('Extra raw args:', config.extraArgs || '');
     if (t !== undefined) { config.extraArgs = t; saveConfig(); }
@@ -3852,6 +3908,7 @@ async function cmdConfig() {
   for (;;) {
     const action = await pick('Seppi settings', [
       { label: 'Model', description: config.modelPath ? path.basename(path.dirname(expand(config.modelPath))) : '(not set)', value: 'model' },
+      { label: 'LoRA adapters', description: loraSummary(), value: 'lora' },
       { label: 'Drafter', description: config.drafter, value: 'drafter' },
       { label: 'Context size maximum', description: config.contextSize === 0 ? 'auto' : fmtCtx(config.contextSize), value: 'ctx' },
       { label: 'Host', description: config.host || '(server default)', value: 'host' },
@@ -3882,6 +3939,7 @@ async function cmdConfig() {
     ], {});
     if (!action || action === '__done__') return;
     if (action === 'model') await pickModelEntry();
+    else if (action === 'lora') await pickLora();
     else if (action === 'drafter') await pickDrafter();
     else if (action === 'ctx') await pickCtx();
     else if (action === 'host') await pickHost();
