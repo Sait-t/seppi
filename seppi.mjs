@@ -2031,22 +2031,17 @@ function apiPath(apiType) {
 }
 
 // KV presets offset the memory-vs-quality trade-off roughly in order.
-// Since seppia 0.8.3 the ternary/k8v4/int4/fp4 formats are Inkling-2-Mini
-// only — other families accept bf16/fp8/int8/seal2..seal42 and reject the
-// rest at startup, so the picker marks them.
-const INKLING_ONLY_KV = new Set(['k8v4', 'tq3', 'tq4', 'int4', 'fp4']);
+// seppia 0.9.0 standardized on a 7-format SSOT — k8v4, int4, fp4, tq4 and tq3
+// are gone; passing any of them (CLI or SEPPIA_KV) fails fast at startup with
+// a migration hint, so the picker only offers the survivors.
+const REMOVED_KV = new Set(['k8v4', 'int4', 'fp4', 'tq4', 'tq3']);
 const KV_PRESETS = [
   ['seal2', '2-bit SealKV — smallest KV cache'],
   ['seal3', '3-bit SealKV'],
   ['seal4', '4-bit SealKV'],
   ['seal42', '4.2-bit SealKV'],
-  ['tq3', '3-bit ternary (Inkling-2 only)'],
-  ['tq4', '4-bit ternary (Inkling-2 only)'],
-  ['k8v4', 'int8 keys / 4-bit values (Inkling-2 only)'],
   ['fp8', '8-bit float — near-lossless'],
   ['int8', '8-bit integer'],
-  ['int4', '4-bit integer (Inkling-2 only)'],
-  ['fp4', '4-bit float (Inkling-2 only)'],
   ['bf16', 'bfloat16 — largest, exact'],
 ];
 
@@ -2075,17 +2070,17 @@ async function pickKv() {
     config.quant = v;
   }
   saveConfig();
-  warnInklingOnlyKv();
+  warnRemovedKv();
 }
 
-// seppia >= 0.8.3 rejects Inkling-2-only KV formats for every other family.
-// Best-effort name check: warn, don't block (the startup watcher catches the
-// server's own rejection too).
-function warnInklingOnlyKv() {
+// seppia >= 0.9.0 fails fast at startup when a removed legacy KV format
+// (k8v4/int4/fp4/tq4/tq3) reaches it. Best-effort name check: warn, don't
+// block — the server's own migration hint is the final word.
+function warnRemovedKv() {
   const m = String(config.quant || '').match(/(?:^|,)kv=([a-z0-9_]+)/i);
   const kv = m && m[1].toLowerCase();
-  if (kv && INKLING_ONLY_KV.has(kv) && !/inkling/i.test(String(config.modelPath || ''))) {
-    console.log(yellow(`warning: kv=${kv} is Inkling-2-only — seppia >= 0.8.3 rejects it for other model families`));
+  if (kv && REMOVED_KV.has(kv)) {
+    console.log(yellow(`warning: kv=${kv} was removed in seppia 0.9.0 — pick one of ${KV_PRESETS.map(([k]) => k).join('/')}`));
   }
 }
 
@@ -3830,7 +3825,7 @@ Options:
   --drafter-path P  Drafter checkpoint directory (for dflash2)
   --vision V      Vision mode: auto|on|off|resident|dynamic (a PATH also works)
   --vision-path P Explicit mmproj weights file — survives mode changes
-  --kv-spec S     KV quantization preset (seal2|seal3|seal4|seal42|tq3|tq4|k8v4|fp8|int8|int4|fp4|bf16)
+  --kv-spec S     KV quantization preset (seal2|seal3|seal4|seal42|fp8|int8|bf16)
   --kv-host B     Host-RAM KV parking budget (off|auto|8gb…) - lets KV exceed VRAM
   --kv-disk S     NVMe KV parking for warm prefixes (off|auto|DIR; default: auto)
   --reserve N     Reserve N tokens for the final answer (--thinking-answer-reserve)
